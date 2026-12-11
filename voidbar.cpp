@@ -1,0 +1,1401 @@
+// VoidBar - barra de tarefas leve em C++ / Win32 puro
+// Alvo Windows 10: sem isto alguns MinGW escondem APIs como IDesktopWallpaper
+#undef _WIN32_WINNT
+#undef WINVER
+#undef NTDDI_VERSION
+#define _WIN32_WINNT 0x0A00
+#define WINVER 0x0A00
+#define NTDDI_VERSION 0x0A000000
+#include <windows.h>
+#include <windowsx.h>
+#include <shellapi.h>
+#include <dwmapi.h>
+#include <commdlg.h>
+#include <commctrl.h>
+#include <shlobj.h>
+#include <propsys.h>
+#include <vector>
+#include <string>
+#include <map>
+#include <tlhelp32.h>
+#include <psapi.h>
+#include <algorithm>
+#include <cmath>
+#include <memory>
+
+enum { WM_APPBAR = WM_APP + 1, WM_TRAY, T_REFRESH = 1, T_CLOCK, ID_TOGGLE = 100, ID_EXIT, ID_SETTINGS, ID_TASKMGR,
+       ID_LABELS = 200, ID_COLOR, ID_DEFAULT, ID_TOP, ID_BOTTOM };
+
+struct Task { HWND hwnd; INT_PTR id; std::wstring title; HICON icon; RECT rc; std::wstring key; std::vector<HWND> group;
+              std::vector<HMONITOR> mons; }; // mons: monitor de cada janela do grupo (só com mais de um monitor)
+static bool Has(const Task& t, HWND h) { return std::find(t.group.begin(), t.group.end(), h) != t.group.end(); }
+struct Pin { std::wstring lnk, exe, name; HICON icon; };
+enum { T_PREVIEW = 3, T_ENTER, T_TRAY, T_ANIM, T_REBUILD = 50, T_RESTART };
+enum { ID_ANIM = 210, ID_SMALL, ID_MEDIUM, ID_LARGE };
+static std::wstring AppIdOf(HWND h, const std::wstring& exe);
+static std::vector<Pin> g_pins;
+static HWND g_preview, g_cal;
+static std::wstring g_previewTitle;
+static HWND g_host, g_trayWin; // bandeja (tray.h)
+static HWND NativeTray();
+static void StartTrayHost(), StopTrayHost(), RaiseTrayHost();
+static void HidePreview();
+static void Launch(const std::wstring& target);
+
+static HWND g_bar;
+static bool Ours(HWND h) { DWORD pid = 0; GetWindowThreadProcessId(h, &pid); return pid == GetCurrentProcessId(); }
+static std::vector<Task> g_tasks;
+static std::vector<HWND> g_bars; // uma barra por monitor; g_bars[0] == g_bar
+static HWND g_active, g_painting;
+static std::vector<std::wstring> g_order;
+static bool g_dragging;
+static int g_startX;
+static std::wstring g_lastTarget;
+static void Redraw() { for (HWND h : g_bars) InvalidateRect(h, nullptr, FALSE); }
+static bool g_anim = true;
+static int g_size = 100; // 85, 100 ou 135 (%)
+static HFONT g_barFont;
+static std::map<INT_PTR, int> g_lvHover, g_lvActive; // progresso das animações, 0 a 100
+static void Animate() {
+    Redraw();
+    if (g_anim) SetTimer(g_bar, T_ANIM, 15, nullptr);
+}
+static int Level(std::map<INT_PTR, int>& m, INT_PTR id, bool on) { return g_anim ? m[id] : on ? 100 : 0; }
+static bool g_on = false;
+static UINT g_shellMsg, g_taskbarMsg;
+static HWINEVENTHOOK g_hook;
+static HFONT g_font, g_iconFont;
+enum { HIT_START = 1, HIT_PEEK, HIT_CLOCK, HIT_TRAY, HIT_MORE }; // fixados fechados: 100+ // botões de janela usam o próprio HWND como id
+static INT_PTR g_hover, g_down;
+static int g_dpi = 96;
+static const COLORREF DEFAULT_COLOR = RGB(30, 34, 42);
+static COLORREF g_color = DEFAULT_COLOR;
+static bool g_labels = true, g_bottom = false;
+static HWND g_settings;
+
+static int S(int v) { return MulDiv(v, g_dpi, 96); }
+static int B(int v);
+#include "lang.h"
+
+// ---------- DPI por monitor ----------
+// g_dpi é o do monitor da barra em uso (g_active); Paint e Position trocam por um momento para o
+// da barra que estão tratando. Cada DPI tem as suas fontes, criadas na primeira vez que aparece.
+static int g_sysDpi = 96;
+struct DpiFonts { HFONT bar, icon, ui; };
+static std::map<int, DpiFonts> g_fontSet;
+static HMONITOR BarMonitor(HWND bar) {
+    HMONITOR m = bar ? (HMONITOR)GetWindowLongPtrW(bar, GWLP_USERDATA) : nullptr;
+    return m ? m : MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+}
+static int DpiOf(HWND bar) {
+    typedef HRESULT (WINAPI *GetDpi)(HMONITOR, int, UINT*, UINT*);
+    static GetDpi get = (GetDpi)(void*)GetProcAddress(LoadLibraryW(L"shcore.dll"), "GetDpiForMonitor");
+    UINT x = 0, y = 0;
+    return get && SUCCEEDED(get(BarMonitor(bar), 0, &x, &y)) && x ? (int)x : g_sysDpi;
+}
+static int B(int v);
+static void UseDpi(int dpi) {
+    g_dpi = dpi;
+    DpiFonts& f = g_fontSet[dpi];
+    if (!f.bar) {
+        f.bar = CreateFontW(-B(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+        f.icon = CreateFontW(-B(15), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe MDL2 Assets");
+        f.ui = CreateFontW(-S(13), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
+    }
+    g_barFont = f.bar; g_iconFont = f.icon; g_font = f.ui;
+}
+static void SetActive(HWND bar) { // barra sob o mouse: popups e medidas seguem o DPI dela
+    g_active = bar;
+    int dpi = DpiOf(bar);
+    if (dpi != g_dpi) UseDpi(dpi);
+}
+// Monitor de uma janela; minimizada, o da posição em que ela volta
+static HMONITOR WinMonitor(HWND w) {
+    WINDOWPLACEMENT p = {sizeof p};
+    if (IsIconic(w) && GetWindowPlacement(w, &p)) return MonitorFromRect(&p.rcNormalPosition, MONITOR_DEFAULTTONEAREST);
+    return MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST);
+}
+// Janelas do botão que estão no monitor desta barra (com um monitor só: todas)
+static std::vector<HWND> Here(const Task& t, HWND bar) {
+    if (g_bars.size() <= 1 || !t.hwnd || t.mons.size() != t.group.size()) return t.group;
+    HMONITOR m = BarMonitor(bar);
+    std::vector<HWND> list;
+    for (size_t i = 0; i < t.group.size(); i++) if (t.mons[i] == m) list.push_back(t.group[i]);
+    return list;
+}
+
+// ---------- Lista de janelas ----------
+static bool IsTaskWindow(HWND h) {
+    if (h == g_bar || !IsWindowVisible(h) || !GetWindowTextLengthW(h)) return false;
+    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if (!(ex & WS_EX_APPWINDOW) && ((ex & WS_EX_TOOLWINDOW) || GetWindow(h, GW_OWNER))) return false;
+    int cloaked = 0; // janelas ocultas (UWP suspensa, outra área de trabalho virtual)
+    DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof cloaked);
+    return !cloaked;
+}
+
+static HICON IconOf(HWND h, bool* real = nullptr) {
+    DWORD_PTR r = 0;
+    if (!IsHungAppWindow(h)) SendMessageTimeoutW(h, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 50, &r);
+    if (!r) r = GetClassLongPtrW(h, GCLP_HICON);
+    if (!r) r = GetClassLongPtrW(h, GCLP_HICONSM);
+    if (real) *real = r != 0;
+    return r ? (HICON)r : LoadIconW(nullptr, IDI_APPLICATION);
+}
+
+// Cache por janela: caminho do .exe, ID do app e ícone. Sem isto cada atualização abria um
+// processo e mandava WM_GETICON para TODAS as janelas, e o ID de apps UWP (chamada COM entre
+// processos que pode travar) era consultado várias vezes por janela.
+struct WinInfo { DWORD pid; std::wstring exe, app; bool appDone; HICON icon; bool iconReal; ULONGLONG iconTick; };
+static std::map<HWND, WinInfo> g_winCache;
+static std::wstring QueryAppId(HWND h, const std::wstring& exe);
+
+static WinInfo& InfoOf(HWND h) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    auto it = g_winCache.find(h);
+    if (it != g_winCache.end() && it->second.pid == pid) return it->second;
+    WinInfo w = {};
+    w.pid = pid;
+    DWORD size = MAX_PATH;
+    wchar_t path[MAX_PATH] = L"";
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        QueryFullProcessImageNameW(p, 0, path, &size);
+        CloseHandle(p);
+    }
+    w.exe = path;
+    return g_winCache[h] = w;
+}
+static HICON CachedIcon(HWND h) {
+    WinInfo& w = InfoOf(h);
+    ULONGLONG now = GetTickCount64();
+    if (!w.icon || !w.iconReal || now - w.iconTick > 5000) {
+        w.icon = IconOf(h, &w.iconReal);
+        w.iconTick = now;
+    }
+    return w.icon;
+}
+static std::wstring AppIdOf(HWND h, const std::wstring& exe) {
+    if (!h) return L"";
+    WinInfo& w = InfoOf(h);
+    if (!w.appDone) {
+        // janela travada: a consulta ao app UWP poderia bloquear a barra inteira
+        if (exe.find(L"ApplicationFrameHost.exe") != std::wstring::npos && IsHungAppWindow(h)) return L"";
+        w.app = QueryAppId(h, exe);
+        w.appDone = true;
+    }
+    return w.app;
+}
+
+static BOOL CALLBACK Collect(HWND h, LPARAM p) {
+    if (IsTaskWindow(h)) ((std::vector<HWND>*)p)->push_back(h);
+    return TRUE;
+}
+
+static void PinDir(wchar_t* dir) {
+    ExpandEnvironmentStringsW(L"%APPDATA%\\VoidBar\\", dir, MAX_PATH);
+    if (!CreateDirectoryW(dir, nullptr)) return; // já existe
+    wchar_t old[MAX_PATH];
+    ExpandEnvironmentStringsW(L"%APPDATA%\\Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar\\", old, MAX_PATH);
+    WIN32_FIND_DATAW f;
+    HANDLE find = FindFirstFileW((std::wstring(old) + L"*.lnk").c_str(), &f);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do CopyFileW((std::wstring(old) + f.cFileName).c_str(), (std::wstring(dir) + f.cFileName).c_str(), TRUE);
+    while (FindNextFileW(find, &f));
+    FindClose(find);
+}
+
+// Atalhos fixados (apps da Microsoft Store não criam atalho nesta pasta)
+static void LoadPins() {
+    for (auto& p : g_pins) DestroyIcon(p.icon);
+    g_pins.clear();
+    wchar_t dir[MAX_PATH];
+    PinDir(dir);
+    WIN32_FIND_DATAW f;
+    HANDLE find = FindFirstFileW((std::wstring(dir) + L"*.lnk").c_str(), &f);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        std::wstring lnk = std::wstring(dir) + f.cFileName, name = f.cFileName;
+        name.resize(name.size() - 4);
+        wchar_t exe[MAX_PATH] = L"";
+        IShellLinkW* link;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&link))) {
+            IPersistFile* file;
+            if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, (void**)&file))) {
+                if (SUCCEEDED(file->Load(lnk.c_str(), STGM_READ))) link->GetPath(exe, MAX_PATH, nullptr, 0);
+                file->Release();
+            }
+            link->Release();
+        }
+        if (!*exe && name.find(L"Explor") != std::wstring::npos)
+            ExpandEnvironmentStringsW(L"%WINDIR%\\explorer.exe", exe, MAX_PATH);
+        SHFILEINFOW info = {};
+        SHGetFileInfoW(lnk.c_str(), 0, &info, sizeof info, SHGFI_ICON | SHGFI_LARGEICON);
+        g_pins.push_back({lnk, exe, name, info.hIcon});
+    } while (FindNextFileW(find, &f));
+    FindClose(find);
+}
+
+static std::wstring ExeOf(HWND h) { return InfoOf(h).exe; }
+
+static size_t Rank(const std::wstring& key) {
+    size_t i = 0;
+    while (i < g_order.size() && lstrcmpiW(g_order[i].c_str(), key.c_str())) i++;
+    return i;
+}
+static void SortTasks() { // janelas do mesmo programa ficam juntas
+    for (auto& t : g_tasks) if (Rank(t.key) == g_order.size()) g_order.push_back(t.key);
+    std::stable_sort(g_tasks.begin(), g_tasks.end(),
+                     [](const Task& a, const Task& b) { return Rank(a.key) < Rank(b.key); });
+}
+static void SaveOrder() {
+    std::wstring all;
+    for (auto& k : g_order) all += k + L"|";
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\VoidBar", L"Ordem", REG_SZ, all.c_str(),
+                    (DWORD)((all.size() + 1) * sizeof(wchar_t)));
+}
+static void LoadOrder() {
+    DWORD size = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\VoidBar", L"Ordem", RRF_RT_REG_SZ, nullptr, nullptr, &size)) return;
+    std::wstring all(size / sizeof(wchar_t), 0);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\VoidBar", L"Ordem", RRF_RT_REG_SZ, nullptr, &all[0], &size)) return;
+    for (size_t a = 0, b; (b = all.find(L'|', a)) != std::wstring::npos; a = b + 1)
+        g_order.push_back(all.substr(a, b - a));
+}
+
+static void AddWindow(HWND h) {
+    wchar_t title[200] = L"";
+    GetWindowTextW(h, title, 200);
+    g_tasks.push_back({h, (INT_PTR)h, title, CachedIcon(h), {}, ExeOf(h)});
+}
+
+static void Refresh() {
+    std::vector<HWND> now, order;
+    EnumWindows(Collect, (LPARAM)&now);
+    for (auto& t : g_tasks)
+        if (std::find(now.begin(), now.end(), t.hwnd) != now.end()) order.push_back(t.hwnd);
+    for (HWND h : now)
+        if (std::find(order.begin(), order.end(), h) == order.end()) order.push_back(h);
+    for (auto it = g_winCache.begin(); it != g_winCache.end();) // esquece janelas que fecharam
+        it = std::find(now.begin(), now.end(), it->first) == now.end() ? g_winCache.erase(it) : std::next(it);
+    std::vector<std::wstring> exes;
+    for (HWND h : order) exes.push_back(ExeOf(h));
+    g_tasks.clear();
+    for (size_t i = 0; i < g_pins.size(); i++) { // fixados primeiro, abertos ou não
+        bool open = false;
+        for (size_t j = 0; j < order.size(); j++)
+            if (order[j] && !g_pins[i].exe.empty() && !lstrcmpiW(exes[j].c_str(), g_pins[i].exe.c_str())) {
+                AddWindow(order[j]);
+                order[j] = nullptr;
+                open = true;
+            }
+        if (!open) g_tasks.push_back({nullptr, (INT_PTR)(100 + i), g_pins[i].name, g_pins[i].icon, {},
+                                   g_pins[i].exe.empty() ? g_pins[i].lnk : g_pins[i].exe});
+    }
+    for (HWND h : order) if (h) AddWindow(h);
+    SortTasks();
+    // um botão por programa (apps UWP dividem o mesmo .exe: separa pelo ID)
+    auto groupOf = [](const Task& t) {
+        return t.key.find(L"ApplicationFrameHost.exe") != std::wstring::npos ? AppIdOf(t.hwnd, t.key) : t.key;
+    };
+    std::vector<Task> merged;
+    std::vector<std::wstring> keys; // chave de agrupamento de cada botão, calculada uma única vez
+    for (auto& t : g_tasks) {
+        std::wstring k = t.hwnd ? groupOf(t) : L"";
+        Task* same = nullptr;
+        if (t.hwnd) for (size_t i = 0; i < merged.size(); i++) if (merged[i].hwnd && !lstrcmpiW(keys[i].c_str(), k.c_str())) same = &merged[i];
+        if (same) { same->group.push_back(t.hwnd); continue; }
+        merged.push_back(t);
+        keys.push_back(k);
+        if (t.hwnd) merged.back().group = {t.hwnd};
+    }
+    g_tasks.swap(merged);
+    if (g_bars.size() > 1) // cada barra mostra só as janelas do seu monitor
+        for (auto& t : g_tasks) for (HWND h : t.group) t.mons.push_back(WinMonitor(h));
+    // esquece o estado de animação de botões que sumiram (os ids são HWNDs: a lista só crescia)
+    for (auto* m : {&g_lvHover, &g_lvActive})
+        for (auto it = m->begin(); it != m->end();) {
+            bool keep = it->first < 100;
+            for (auto& t : g_tasks) if (t.id == it->first) { keep = true; break; }
+            it = keep ? std::next(it) : m->erase(it);
+        }
+    Animate();
+}
+
+// ---------- Desenho ----------
+static void Box(HDC dc, RECT r, COLORREF c) {
+    SetDCBrushColor(dc, c);
+    FillRect(dc, &r, (HBRUSH)GetStockObject(DC_BRUSH));
+}
+static void Text(HDC dc, const wchar_t* s, RECT r, UINT align) {
+    DrawTextW(dc, s, -1, &r, align | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX);
+}
+
+// Cores derivadas da cor escolhida, legíveis em fundo claro ou escuro
+static bool IsLight() {
+    return (GetRValue(g_color) * 299 + GetGValue(g_color) * 587 + GetBValue(g_color) * 114) / 1000 > 140;
+}
+static COLORREF Offset(COLORREF c, int d) {
+    auto f = [d](int v) { return std::max(0, std::min(255, v + d)); };
+    return RGB(f(GetRValue(c)), f(GetGValue(c)), f(GetBValue(c)));
+}
+static COLORREF Tint(int d) { return Offset(g_color, IsLight() ? -d : d); }
+
+// Realce com o cursor em cima e enquanto pressionado
+static COLORREF Shade(INT_PTR id, COLORREF c) {
+    if (g_painting != g_active) return c;
+    int d = 0;
+    if (g_dragging && g_down == id) d = IsLight() ? -42 : -14;
+    else if (g_down) { if (g_down == id && g_hover == id) d = IsLight() ? -42 : -14; }
+    else d = (IsLight() ? -24 : 26) * Level(g_lvHover, id, g_hover == id) / 100;
+    return Offset(c, d);
+}
+
+// Bitmap da barra durante o Paint: permite mexer nos pixels dos cantos direto na memória
+// (GetPixel/SetPixelV por pixel eram o trecho mais caro do desenho)
+static HDC g_dibDc;
+static DWORD* g_dibPx;
+static int g_dibW, g_dibH;
+
+// Cobertura (0..256) de cada pixel do canto para um dado raio; calculada uma vez por raio
+static const std::vector<int>& CornerMask(int rad) {
+    static std::map<int, std::vector<int>> cache;
+    std::vector<int>& m = cache[rad];
+    if (m.empty()) {
+        m.resize((size_t)rad * rad);
+        for (int y = 0; y < rad; y++)
+            for (int x = 0; x < rad; x++) {
+                double a = std::min(1.0, rad - std::hypot(rad - x - .5, rad - y - .5) + .5);
+                m[(size_t)y * rad + x] = a <= 0 ? 0 : (int)(a * 256);
+            }
+    }
+    return m;
+}
+
+// Retângulo arredondado com bordas suaves (só os cantos são calculados pixel a pixel)
+static void Round(HDC dc, RECT r, COLORREF c, int rad) {
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0 || c == g_color) return; // igual ao fundo: nada a desenhar
+    rad = std::min(rad, std::min(w, h) / 2);
+    Box(dc, {r.left + rad, r.top, r.right - rad, r.bottom}, c);
+    if (rad <= 0) return;
+    Box(dc, {r.left, r.top + rad, r.left + rad, r.bottom - rad}, c);
+    Box(dc, {r.right - rad, r.top + rad, r.right, r.bottom - rad}, c);
+    const std::vector<int>& mask = CornerMask(rad);
+    const bool direct = dc == g_dibDc && g_dibPx;
+    if (direct) GdiFlush(); // o que o GDI já desenhou precisa estar na memória antes de lermos
+    const int cr = GetRValue(c), cg = GetGValue(c), cb = GetBValue(c);
+    for (int y = 0; y < rad; y++)
+        for (int x = 0; x < rad; x++) {
+            int a = mask[(size_t)y * rad + x];
+            if (a <= 0) continue;
+            const POINT pts[] = {{r.left + x, r.top + y}, {r.right - 1 - x, r.top + y},
+                                 {r.left + x, r.bottom - 1 - y}, {r.right - 1 - x, r.bottom - 1 - y}};
+            for (POINT p : pts) {
+                if (direct) {
+                    if (p.x < 0 || p.y < 0 || p.x >= g_dibW || p.y >= g_dibH) continue;
+                    DWORD& px = g_dibPx[(size_t)p.y * g_dibW + p.x];
+                    int ob = px & 255, og = (px >> 8) & 255, orr = (px >> 16) & 255;
+                    px = (DWORD)(orr + (cr - orr) * a / 256) << 16 | (DWORD)(og + (cg - og) * a / 256) << 8 |
+                         (DWORD)(ob + (cb - ob) * a / 256);
+                } else {
+                    COLORREF o = GetPixel(dc, p.x, p.y);
+                    if (o == CLR_INVALID) continue;
+                    SetPixelV(dc, p.x, p.y, RGB(GetRValue(o) + (cr - (int)GetRValue(o)) * a / 256,
+                                               GetGValue(o) + (cg - (int)GetGValue(o)) * a / 256,
+                                               GetBValue(o) + (cb - (int)GetBValue(o)) * a / 256));
+                }
+            }
+        }
+}
+
+#include "widgets.h"
+
+// Botões que não cabem antes dos widgets vão para o menu do botão "mais" (g_moreRc)
+static RECT g_moreRc;
+static std::vector<INT_PTR> g_moreIds;
+static void Layout(HWND bar, int right, int H) {
+    int x = B(46), pinned = 0, open = 0, limit = right - B(104) - WidgetsWidth();
+    g_moreRc = {}; g_moreIds.clear();
+    std::vector<Task*> shown;
+    for (auto& t : g_tasks) {
+        t.rc = {}; // fora desta barra: retângulo vazio, não desenha nem recebe clique
+        if (t.hwnd && Here(t, bar).empty()) continue;
+        shown.push_back(&t);
+        (t.hwnd ? open : pinned)++;
+    }
+    int w = open ? std::min(B(g_labels ? 190 : 40), (limit - x - pinned * B(40)) / open) : 0;
+    bool overflow = open && w < B(36);
+    if (overflow) { w = B(40); limit -= B(34); } // só ícones, e espaço para o botão "mais"
+    for (Task* t : shown) {
+        int iw = t->hwnd ? w : B(40);
+        if (overflow && (!g_moreIds.empty() || x + iw > limit)) { g_moreIds.push_back(t->id); continue; }
+        t->rc = {x, B(3), x + iw - B(3), H - B(3)};
+        x += iw;
+    }
+    if (!g_moreIds.empty()) g_moreRc = {x, B(3), x + B(31), H - B(3)};
+}
+
+static HWINEVENTHOOK g_winHook, g_winHook2, g_winHook3;
+#include "glass.h"
+
+// Superfície de desenho de cada barra, guardada entre pinturas. Antes um DC e um bitmap do
+// tamanho da barra eram criados e destruídos a cada pintura (até 66 por segundo nas animações).
+struct Surface { HDC dc; HBITMAP bmp; HGDIOBJ old; DWORD* px; int w, h; };
+static std::map<HWND, Surface> g_surf;
+static void FreeSurface(HWND h) {
+    auto it = g_surf.find(h);
+    if (it == g_surf.end()) return;
+    SelectObject(it->second.dc, it->second.old);
+    DeleteObject(it->second.bmp); DeleteDC(it->second.dc);
+    g_surf.erase(it);
+}
+static Surface* SurfaceFor(HWND h, HDC screen, int w, int hh) {
+    auto it = g_surf.find(h);
+    if (it != g_surf.end() && it->second.w == w && it->second.h == hh) return &it->second;
+    FreeSurface(h);
+    BITMAPINFO info = {{sizeof(BITMAPINFOHEADER), w, -hh, 1, 32, BI_RGB}};
+    Surface s = {CreateCompatibleDC(screen), nullptr, nullptr, nullptr, w, hh};
+    s.bmp = CreateDIBSection(screen, &info, DIB_RGB_COLORS, (void**)&s.px, nullptr, 0);
+    if (!s.dc || !s.bmp) { if (s.bmp) DeleteObject(s.bmp); if (s.dc) DeleteDC(s.dc); return nullptr; }
+    s.old = SelectObject(s.dc, s.bmp);
+    return &(g_surf[h] = s);
+}
+
+static void PaintBar(HWND h);
+static void Paint(HWND h) { // desenha no DPI do monitor desta barra e volta ao da barra em uso
+    int dpi = g_dpi, own = DpiOf(h);
+    if (own != dpi) UseDpi(own);
+    PaintBar(h);
+    if (own != dpi) UseDpi(dpi);
+}
+static void PaintBar(HWND h) {
+    g_painting = h;
+    PAINTSTRUCT ps;
+    HDC screen = BeginPaint(h, &ps);
+    RECT c; GetClientRect(h, &c);
+    Surface* surf = c.right > 0 && c.bottom > 0 ? SurfaceFor(h, screen, c.right, c.bottom) : nullptr;
+    if (!surf) { EndPaint(h, &ps); return; }
+    HDC dc = surf->dc;
+    DWORD* pixels = surf->px;
+    HGDIOBJ oldFont = SelectObject(dc, g_barFont);
+    g_dibDc = dc; g_dibPx = pixels; g_dibW = c.right; g_dibH = c.bottom;
+    SetBkMode(dc, TRANSPARENT);
+    const COLORREF fore = IsLight() ? RGB(20, 22, 28) : RGB(236, 239, 244);
+    SetTextColor(dc, fore);
+    Box(dc, c, g_color);
+    g_glassNow = GlassOn(h);
+    const std::vector<DWORD>* back = g_glassNow && pixels ? &BackdropFor(h, c.right, c.bottom) : nullptr;
+    if (back && back->size() == (size_t)c.right * c.bottom) {
+        GdiFlush();
+        std::copy(back->begin(), back->end(), pixels);
+    } else Box(dc, g_bottom ? RECT{0, 0, c.right, 1} : RECT{0, c.bottom - 1, c.right, c.bottom}, Tint(30));
+    g_back[h].on = g_glassNow;
+
+    const COLORREF bg = g_color;
+    int H = c.bottom, right = c.right;
+    Round(dc, {B(2), B(3), B(42), H - B(3)}, Shade(HIT_START, bg), B(6));
+    Round(dc, {right - B(10), 0, right, H}, Shade(HIT_PEEK, bg), 0);
+    Box(dc, {right - B(10), B(6), right - B(10) + 1, H - B(6)}, Tint(60));
+    Round(dc, {right - B(70), B(3), right - B(12), H - B(3)}, Shade(HIT_CLOCK, bg), B(6));
+    Round(dc, {right - B(100), B(3), right - B(72), H - B(3)}, Shade(HIT_TRAY, bg), B(6));
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t clock[16];
+    wsprintfW(clock, L"%02d:%02d", st.wHour, st.wMinute);
+    Text(dc, clock, {right - B(70), B(2), right - B(12), H / 2 + B(1)}, DT_CENTER);
+    wsprintfW(clock, L"%02d/%02d", st.wDay, st.wMonth);
+    SetTextColor(dc, Tint(150));
+    Text(dc, clock, {right - B(70), H / 2 - B(1), right - B(12), H - B(2)}, DT_CENTER);
+    SetTextColor(dc, fore);
+    SelectObject(dc, g_iconFont);
+    Text(dc, L"\uE71D", {0, 0, B(44), H}, DT_CENTER);
+    Text(dc, L"\uE70E", {right - B(100), 0, right - B(72), H}, DT_CENTER);
+    SelectObject(dc, g_barFont);
+
+    DrawWidgets(dc, right, H);
+    Layout(h, right, H);
+    HWND fg = GetForegroundWindow();
+    bool activeMore = false;
+    for (auto& t : g_tasks) if (Has(t, fg) && std::count(g_moreIds.begin(), g_moreIds.end(), t.id)) activeMore = true;
+    if (g_moreRc.right) { // botão "mais": em destaque se a janela ativa está no menu
+        Round(dc, g_moreRc, Shade(HIT_MORE, Tint(activeMore ? 40 : 16)), B(6));
+        SelectObject(dc, g_iconFont);
+        Text(dc, L"\uE712", g_moreRc, DT_CENTER);
+        SelectObject(dc, g_barFont);
+    }
+    for (auto& t : g_tasks) {
+        if (t.rc.right <= t.rc.left) continue; // em outro monitor ou no menu "mais"
+        size_t count = t.hwnd ? Here(t, h).size() : 0;
+        int x = t.rc.left, iw = t.rc.right - x + B(3);
+        bool active = Has(t, fg), label = g_labels && t.hwnd && iw > B(50);
+        Round(dc, t.rc, Shade(t.id, t.hwnd ? Tint(active ? 40 : 16) : bg), B(6));
+        if (t.hwnd) { // traço: só programas abertos; longo e azul no ativo
+            int lv = Level(g_lvActive, t.id, active), mid = (t.rc.left + t.rc.right) / 2;
+            int half = B(5) + std::max(0, (int)(t.rc.right - t.rc.left) / 2 - B(9)) * lv / 100;
+            COLORREF line = active ? RGB(64, 156, 255) : Tint(110);
+            bool many = count > 1;
+            Round(dc, {mid - half, H - B(7), mid + half - (many ? B(5) : 0), H - B(4)}, line, B(2));
+            if (many) { // segundo traço e "folha" atrás: há mais de uma janela
+                Round(dc, {mid + half - B(3), H - B(7), mid + half + B(1), H - B(4)}, line, B(2));
+                Box(dc, {t.rc.right - B(3), t.rc.top + B(4), t.rc.right - B(2), t.rc.bottom - B(4)}, Tint(90));
+            }
+        }
+        DrawIconEx(dc, label ? x + B(7) : x + (iw - B(21)) / 2, (H - B(18)) / 2 - B(2), t.icon, B(18), B(18), 0, nullptr, DI_NORMAL);
+        std::wstring name = count > 1 ? L"(" + std::to_wstring(count) + L") " + t.title : t.title;
+        if (label) Text(dc, name.c_str(), {x + B(30), 0, t.rc.right - B(4), H}, DT_LEFT);
+    }
+    BitBlt(screen, 0, 0, c.right, c.bottom, dc, 0, 0, SRCCOPY);
+    g_dibDc = nullptr; g_dibPx = nullptr;
+    SelectObject(dc, oldFont);
+    EndPaint(h, &ps);
+}
+
+// ---------- Barra do Windows ----------
+static const wchar_t* KEY = L"Software\\VoidBar";
+static HWINEVENTHOOK g_trayHook;
+
+static void ShowNative(int cmd) {
+    for (auto name : {L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"})
+        for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, name, nullptr));) if (!Ours(h)) ShowWindow(h, cmd);
+}
+static void SetState(LPARAM state) {
+    APPBARDATA a = {}; a.cbSize = sizeof a;
+    a.hWnd = NativeTray(); a.lParam = state;
+    SHAppBarMessage(ABM_SETSTATE, &a);
+}
+// O estado original fica no Registro, para sobreviver a travamentos
+static bool Saved(DWORD* state) {
+    DWORD size = sizeof *state;
+    return !RegGetValueW(HKEY_CURRENT_USER, KEY, L"Estado", RRF_RT_REG_DWORD, nullptr, state, &size);
+}
+static void HideNative() {
+    DWORD state;
+    if (!Saved(&state)) {
+        APPBARDATA a = {}; a.cbSize = sizeof a;
+        state = (DWORD)SHAppBarMessage(ABM_GETSTATE, &a);
+        RegSetKeyValueW(HKEY_CURRENT_USER, KEY, L"Estado", REG_DWORD, &state, sizeof state);
+    }
+    SetState(ABS_AUTOHIDE); // libera o espaço que a barra ocupava
+    ShowNative(SW_HIDE);
+}
+static void RestoreNative() {
+    DWORD state;
+    if (!Saved(&state)) return;
+    ShowNative(SW_SHOWNA);
+    SetState(state);
+    RegDeleteKeyValueW(HKEY_CURRENT_USER, KEY, L"Estado");
+}
+// O Windows às vezes reexibe a barra (ex.: ao abrir o Iniciar)
+static void CALLBACK OnTrayShow(HWINEVENTHOOK, DWORD, HWND h, LONG obj, LONG, DWORD, DWORD) {
+    if (!g_on || Ours(h) || obj != OBJID_WINDOW) return;
+    wchar_t c[32] = L"";
+    GetClassNameW(h, c, 32);
+    if (!lstrcmpW(c, L"Shell_TrayWnd") || !lstrcmpW(c, L"Shell_SecondaryTrayWnd")) { ShowWindow(h, SW_HIDE); RaiseTrayHost(); }
+}
+// Segundo processo, parado, que devolve a barra se o principal for encerrado à força
+static void StartWatchdog() {
+    wchar_t exe[MAX_PATH], line[MAX_PATH + 40];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    wsprintfW(line, L"\"%s\" --vigia %lu", exe, GetCurrentProcessId());
+    STARTUPINFOW si = {}; si.cb = sizeof si;
+    PROCESS_INFORMATION pi;
+    if (CreateProcessW(exe, line, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+}
+
+static void ShowMenu() {
+    POINT p; GetCursorPos(&p);
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, ID_TOGGLE, g_on ? T(S_PAUSE) : T(S_RESUME));
+    AppendMenuW(menu, MF_STRING, ID_WIDGETS, T(S_WIDGETS));
+    AppendMenuW(menu, MF_STRING, ID_SETTINGS, T(S_SETTINGS));
+    AppendMenuW(menu, MF_STRING, ID_TASKMGR, T(S_TASKMGR));
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, ID_EXIT, T(S_EXIT));
+    SetForegroundWindow(g_bar);
+    TrackPopupMenu(menu, TPM_RIGHTBUTTON, p.x, p.y, 0, g_bar, nullptr);
+    DestroyMenu(menu);
+}
+
+// ---------- AppBar, bandeja e liga/desliga ----------
+static APPBARDATA Abd(HWND h) {
+    APPBARDATA a = {};
+    a.cbSize = sizeof a; a.hWnd = h; a.uCallbackMessage = WM_APPBAR; a.uEdge = g_bottom ? ABE_BOTTOM : ABE_TOP;
+    return a;
+}
+
+// Último espaço pedido por cada barra. Pedir o mesmo de novo pode fazer o Windows
+// reajustar a área de trabalho sem parar, atrapalhando o arraste dos ícones.
+static std::map<HWND, RECT> g_reserved;
+
+static void Position(HWND h) {
+    int dpi = g_dpi, own = DpiOf(h);
+    if (own != dpi) UseDpi(own); // altura da barra no DPI do monitor dela
+    struct Back { int d; ~Back() { if (d != g_dpi) UseDpi(d); } } back{dpi};
+    APPBARDATA a = Abd(h);
+    HMONITOR mon = (HMONITOR)GetWindowLongPtrW(h, GWLP_USERDATA);
+    if (!mon) mon = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO mi = {}; mi.cbSize = sizeof mi;
+    GetMonitorInfoW(mon, &mi);
+    a.rc = mi.rcMonitor;
+    SHAppBarMessage(ABM_QUERYPOS, &a);
+    if (g_bottom) a.rc.top = a.rc.bottom - B(36);
+    else a.rc.bottom = a.rc.top + B(36);
+    auto last = g_reserved.find(h);
+    if (last != g_reserved.end() && EqualRect(&last->second, &a.rc)) return; // nada mudou
+    g_reserved[h] = a.rc;
+    SHAppBarMessage(ABM_SETPOS, &a);
+    SetWindowPos(h, HWND_TOPMOST, a.rc.left, a.rc.top, a.rc.right - a.rc.left,
+                 a.rc.bottom - a.rc.top, SWP_NOACTIVATE);
+}
+
+static void Tray(DWORD op) {
+    NOTIFYICONDATAW d = {};
+    d.cbSize = sizeof d; d.hWnd = g_bar; d.uID = 1;
+    d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+    d.uCallbackMessage = WM_TRAY;
+    static HICON own = (HICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(1), IMAGE_ICON,
+                                         GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
+    d.hIcon = g_on && own ? own : LoadIconW(nullptr, g_on ? IDI_APPLICATION : IDI_WARNING);
+    lstrcpynW(d.szTip, g_on ? T(S_TIP_ON) : T(S_TIP_OFF), 128);
+    Shell_NotifyIconW(op, &d);
+}
+
+// Maximizar uma janela não gera aviso, então o modo "transparente só na área de trabalho"
+// precisa conferir periodicamente. Os outros modos não precisam: o timer só roda neste.
+enum { T_GLASS = 30 };
+static void SyncGlassTimer() {
+    if (g_on && g_glass && g_deskOnly) SetTimer(g_bar, T_GLASS, 400, nullptr);
+    else KillTimer(g_bar, T_GLASS);
+}
+
+static void ArmClock() { // acorda só na virada do minuto
+    SYSTEMTIME st; GetLocalTime(&st);
+    SetTimer(g_bar, T_CLOCK, (60 - st.wSecond) * 1000 - st.wMilliseconds + 20, nullptr);
+}
+
+static void CALLBACK OnCloak(HWINEVENTHOOK, DWORD, HWND, LONG obj, LONG, DWORD, DWORD) {
+    if (obj == OBJID_WINDOW) SetTimer(g_bar, T_REFRESH, 150, nullptr);
+}
+
+static BOOL CALLBACK AddBar(HMONITOR mon, HDC, LPRECT, LPARAM) {
+    MONITORINFO mi = {}; mi.cbSize = sizeof mi;
+    GetMonitorInfoW(mon, &mi);
+    if (mi.dwFlags & MONITORINFOF_PRIMARY) return TRUE;
+    HWND h = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"VoidBar", L"",
+                             WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    SetWindowLongPtrW(h, GWLP_USERDATA, (LONG_PTR)mon);
+    g_bars.push_back(h);
+    APPBARDATA a = Abd(h);
+    SHAppBarMessage(ABM_NEW, &a);
+    Position(h);
+    ShowWindow(h, SW_SHOWNOACTIVATE);
+    return TRUE;
+}
+
+// Monitor ligado/desligado ou resolução alterada: só refaz as barras. Antes, tudo era
+// desligado e religado (devolvendo e escondendo a barra do Windows e recarregando os ícones).
+static void RebuildBars() {
+    while (g_bars.size() > 1) {
+        APPBARDATA other = Abd(g_bars.back());
+        SHAppBarMessage(ABM_REMOVE, &other);
+        DestroyWindow(g_bars.back());
+        g_bars.pop_back();
+    }
+    g_reserved.clear();
+    g_back.clear();
+    HidePreview();
+    Position(g_bar);
+    EnumDisplayMonitors(nullptr, nullptr, AddBar, 0);
+    Refresh(); // refaz em qual monitor cada janela está
+}
+
+static void SetOn(bool on) {
+    if (on == g_on) return;
+    g_on = on;
+    APPBARDATA a = Abd(g_bar);
+    if (on) {
+        HideNative();
+        DWORD pid = 0;
+        GetWindowThreadProcessId(NativeTray(), &pid);
+        g_trayHook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, nullptr, OnTrayShow,
+                                     pid, 0, WINEVENT_OUTOFCONTEXT);
+        SHAppBarMessage(ABM_NEW, &a);
+        g_back.clear();
+        g_wallSig.clear();
+        SyncGlassTimer();
+        // foco, fim de mover/redimensionar e minimizar: reavalia a lista e a transparência.
+        // (A faixa inteira FOREGROUND..MINIMIZEEND incluía menus, cliques e arrastes de qualquer
+        // programa: cada um disparava uma atualização completa da lista de janelas.)
+        g_winHook = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr, OnCloak,
+                                    0, 0, WINEVENT_OUTOFCONTEXT);
+        g_winHook2 = SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, nullptr, OnCloak,
+                                     0, 0, WINEVENT_OUTOFCONTEXT);
+        g_winHook3 = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND, nullptr, OnCloak,
+                                     0, 0, WINEVENT_OUTOFCONTEXT);
+        g_reserved.clear(); // registro novo: precisa reservar o espaço outra vez
+        Position(g_bar);
+        EnumDisplayMonitors(nullptr, nullptr, AddBar, 0);
+        RegisterShellHookWindow(g_bar);
+        g_hook = SetWinEventHook(0x8017 /*CLOAKED*/, 0x8018 /*UNCLOAKED*/, nullptr, OnCloak,
+                                 0, 0, WINEVENT_OUTOFCONTEXT);
+        LoadPins();
+        StartWidgets();
+        Refresh();
+        ArmClock();
+        ShowWindow(g_bar, SW_SHOWNOACTIVATE);
+        StartTrayHost(); // por último: a barra do Windows já foi escondida
+    } else { // pausada: sem timers, sem ganchos, espaço da tela devolvido
+        StopTrayHost();
+        ShowWindow(g_bar, SW_HIDE);
+        StopWidgets();
+        KillTimer(g_bar, T_CLOCK); KillTimer(g_bar, T_REFRESH); SyncGlassTimer();
+        DeregisterShellHookWindow(g_bar);
+        if (g_hook) UnhookWinEvent(g_hook);
+        if (g_winHook) UnhookWinEvent(g_winHook);
+        if (g_winHook2) UnhookWinEvent(g_winHook2);
+        if (g_winHook3) UnhookWinEvent(g_winHook3);
+        g_hook = g_winHook = g_winHook2 = g_winHook3 = nullptr;
+        SHAppBarMessage(ABM_REMOVE, &a);
+        while (g_bars.size() > 1) {
+            APPBARDATA other = Abd(g_bars.back());
+            SHAppBarMessage(ABM_REMOVE, &other);
+            DestroyWindow(g_bars.back());
+            g_bars.pop_back();
+        }
+        SetActive(g_bar);
+        g_dragging = false;
+        KillTimer(g_bar, T_ANIM);
+        g_lvHover.clear(); g_lvActive.clear();
+        if (g_trayHook) UnhookWinEvent(g_trayHook);
+        g_trayHook = nullptr;
+        RestoreNative();
+        FreeSurface(g_bar); g_back.clear(); // pausada: devolve a memória do desenho e do fundo
+        g_tasks.clear();
+        g_hover = g_down = 0;
+        HidePreview();
+        if (g_cal) DestroyWindow(g_cal);
+    }
+    Tray(NIM_MODIFY);
+}
+
+static void Keys(WORD a, WORD b = 0) {
+    INPUT in[4] = {};
+    WORD k[4] = {a, b ? b : a, b, a};
+    int n = b ? 4 : 2;
+    for (int i = 0; i < n; i++) {
+        in[i].type = INPUT_KEYBOARD; in[i].ki.wVk = k[i];
+        if (i >= n / 2) in[i].ki.dwFlags = KEYEVENTF_KEYUP;
+    }
+    SendInput(n, in, sizeof(INPUT));
+}
+
+// ---------- Prévia e calendário ----------
+static void Popup(HWND h, int center, int w, int height) {
+    RECT bar; GetWindowRect(g_active, &bar);
+    int x = std::max((int)bar.left, std::min(center - w / 2, (int)bar.right - w));
+    int corner = 2; // cantos arredondados nos popups (Windows 11)
+    DwmSetWindowAttribute(h, 33, &corner, sizeof corner);
+    SetWindowPos(h, HWND_TOPMOST, x, g_bottom ? bar.top - height : bar.bottom, w, height,
+                 SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+enum { T_LEAVE = 40 };
+static std::vector<HTHUMBNAIL> g_thumbs;
+static std::vector<HWND> g_prevWins;
+static INT_PTR g_previewId;
+static int g_prevCols = 1, g_cellHover = -1, g_closeHover = -1; // célula sob o cursor; célula cujo × está sob o cursor
+
+static void HidePreview() {
+    KillTimer(g_bar, T_PREVIEW); KillTimer(g_bar, T_LEAVE);
+    for (HTHUMBNAIL t : g_thumbs) DwmUnregisterThumbnail(t);
+    g_thumbs.clear();
+    ShowWindow(g_preview, SW_HIDE);
+}
+// Uma miniatura por janela do grupo; programa fechado mostra só o nome.
+// skip: janela que acabou de ser fechada pelo × (some da prévia antes de o programa sair)
+static void ShowPreview(INT_PTR id, HWND skip = nullptr) {
+    if (!skip) HidePreview();
+    else { // refaz no lugar, sem esconder (não pisca)
+        for (HTHUMBNAIL t : g_thumbs) DwmUnregisterThumbnail(t);
+        g_thumbs.clear();
+    }
+    for (auto& t : g_tasks) {
+        if (t.id != id) continue;
+        RECT bar, c; GetWindowRect(g_active, &bar); GetClientRect(g_active, &c);
+        Layout(g_active, c.right, c.bottom);
+        g_previewId = id; g_cellHover = g_closeHover = -1; g_previewTitle = t.title;
+        g_prevWins.clear();
+        for (HWND h : Here(t, g_active)) if (IsWindow(h) && h != skip) g_prevWins.push_back(h);
+        int n = (int)g_prevWins.size(), cw = S(200), ch = S(150);
+        g_prevCols = std::max(1, std::min(n, (int)(bar.right - bar.left) / cw));
+        int w = n ? g_prevCols * cw : S(260), h = n ? (n + g_prevCols - 1) / g_prevCols * ch : S(32);
+        Popup(g_preview, bar.left + (t.rc.left + t.rc.right) / 2, w, h);
+        InvalidateRect(g_preview, nullptr, TRUE);
+        SetTimer(g_bar, T_LEAVE, 300, nullptr);
+        for (int i = 0; i < n; i++) {
+            HTHUMBNAIL thumb;
+            if (FAILED(DwmRegisterThumbnail(g_preview, g_prevWins[i], &thumb))) continue;
+            g_thumbs.push_back(thumb);
+            SIZE s = {}; DwmQueryThumbnailSourceSize(thumb, &s);
+            double k = std::min((cw - S(16)) / (double)std::max(1, (int)s.cx), (ch - S(40)) / (double)std::max(1, (int)s.cy));
+            int tw = (int)(s.cx * k), th = (int)(s.cy * k);
+            int x = i % g_prevCols * cw + (cw - tw) / 2, y = i / g_prevCols * ch + S(32);
+            DWM_THUMBNAIL_PROPERTIES p = {};
+            p.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE;
+            p.fVisible = TRUE;
+            p.rcDestination = {x, y, x + tw, y + th};
+            DwmUpdateThumbnailProperties(thumb, &p);
+        }
+        return;
+    }
+}
+// Área do × de uma célula da prévia (também é onde o clique fecha a janela)
+static RECT CloseBox(int k) {
+    const int cw = S(200), ch = S(150), left = k % g_prevCols * cw, top = k / g_prevCols * ch;
+    return {left + cw - S(30), top + S(3), left + cw - S(4), top + S(29)};
+}
+static void InvalidateCell(HWND h, int k) { // só a faixa do título da célula: as miniaturas são do DWM
+    if (k < 0) return;
+    const int cw = S(200), ch = S(150), left = k % g_prevCols * cw, top = k / g_prevCols * ch;
+    RECT r = {left, top, left + cw, top + ch};
+    InvalidateRect(h, &r, FALSE);
+}
+static void PreviewHover(HWND h, int cell, int close) {
+    if (cell == g_cellHover && close == g_closeHover) return;
+    InvalidateCell(h, g_cellHover); InvalidateCell(h, cell);
+    g_cellHover = cell; g_closeHover = close;
+}
+static LRESULT CALLBACK PreviewProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    const int cw = S(200), ch = S(150), n = (int)g_prevWins.size();
+    int x = GET_X_LPARAM(l), y = GET_Y_LPARAM(l), i = y / ch * g_prevCols + x / cw;
+    if (i >= n) i = -1;
+    if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (m == WM_MOUSEMOVE) {
+        TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE, h, 0};
+        TrackMouseEvent(&track);
+        bool overClose = i >= 0 && x % cw > cw - S(30) && y % ch < S(30); // mesma área do clique
+        PreviewHover(h, i, overClose ? i : -1);
+    }
+    if (m == WM_MOUSELEAVE) { PreviewHover(h, -1, -1); return 0; }
+    if ((m == WM_LBUTTONUP || m == WM_MBUTTONUP) && i >= 0) {
+        HWND win = g_prevWins[i];
+        bool close = m == WM_MBUTTONUP || (x % cw > cw - S(30) && y % ch < S(30));
+        if (close) {
+            PostMessageW(win, WM_SYSCOMMAND, SC_CLOSE, 0);
+            // a prévia continua aberta com as outras janelas do programa; some só se era a última
+            if (n > 1) ShowPreview(g_previewId, win); else HidePreview();
+        } else {
+            HidePreview();
+            if (IsIconic(win)) ShowWindowAsync(win, SW_RESTORE);
+            SetForegroundWindow(win);
+        }
+        SetTimer(g_bar, T_REFRESH, 200, nullptr);
+        return 0;
+    }
+    if (m != WM_PAINT) return DefWindowProcW(h, m, w, l);
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT c; GetClientRect(h, &c);
+    Box(dc, c, g_color);
+    HGDIOBJ old = SelectObject(dc, g_font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, IsLight() ? RGB(20, 22, 28) : RGB(236, 239, 244));
+    if (!n) Text(dc, g_previewTitle.c_str(), {S(8), 0, c.right - S(8), c.bottom}, DT_LEFT);
+    for (int k = 0; k < n; k++) {
+        int left = k % g_prevCols * cw, top = k / g_prevCols * ch;
+        bool active = g_prevWins[k] == GetForegroundWindow();
+        if (k == g_cellHover || active)
+            Box(dc, {left + S(2), top + S(2), left + cw - S(2), top + ch - S(2)}, Tint(k == g_cellHover ? 36 : 20));
+        wchar_t title[200] = L"";
+        GetWindowTextW(g_prevWins[k], title, 200);
+        Text(dc, title, {left + S(8), top, left + cw - S(30), top + S(30)}, DT_LEFT);
+        if (k == g_closeHover) { // vermelho como o fechar do Windows
+            Round(dc, CloseBox(k), RGB(196, 43, 28), S(4));
+            SetTextColor(dc, RGB(255, 255, 255));
+        }
+        Text(dc, L"\u00D7", {left + cw - S(30), top, left + cw - S(4), top + S(30)}, DT_CENTER);
+        SetTextColor(dc, IsLight() ? RGB(20, 22, 28) : RGB(236, 239, 244));
+    }
+    SelectObject(dc, old);
+    EndPaint(h, &ps);
+    return 0;
+}
+static LRESULT CALLBACK CalProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) PostMessageW(h, WM_CLOSE, 0, 0);
+    if (m == WM_DESTROY) g_cal = nullptr;
+    return DefWindowProcW(h, m, w, l);
+}
+static void ToggleCalendar() {
+    if (g_cal) { DestroyWindow(g_cal); return; }
+    g_cal = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"VoidBarCal", L"", WS_POPUP | WS_BORDER,
+                            0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+    HWND month = CreateWindowExW(0, MONTHCAL_CLASSW, L"", WS_CHILD | WS_VISIBLE, 0, 0, 0, 0,
+                                 g_cal, nullptr, nullptr, nullptr);
+    RECT r = {}, bar;
+    SendMessageW(month, MCM_GETMINREQRECT, 0, (LPARAM)&r);
+    MoveWindow(month, 0, 0, r.right, r.bottom, TRUE);
+    GetWindowRect(g_active, &bar);
+    Popup(g_cal, bar.right, r.right + 2, r.bottom + 2);
+    SetForegroundWindow(g_cal);
+}
+#include "tray.h"
+
+static INT_PTR Hit(LPARAM l) {
+    POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+    RECT c; GetClientRect(g_active, &c);
+    if (!PtInRect(&c, p)) return 0;
+    if (p.x >= c.right - B(10)) return HIT_PEEK;
+    if (p.x >= c.right - B(71)) return HIT_CLOCK;
+    if (p.x >= c.right - B(101)) return HIT_TRAY;
+    if (int id = WidgetHit(p.x, c.right)) return id;
+    if (p.x < B(44)) return HIT_START;
+    Layout(g_active, c.right, c.bottom);
+    for (auto& t : g_tasks)
+        if (p.x >= t.rc.left && p.x < t.rc.right) return t.id;
+    if (p.x >= g_moreRc.left && p.x < g_moreRc.right) return HIT_MORE;
+    return 0;
+}
+
+static bool Step(int& v, bool on) {
+    if (v == (on ? 100 : 0)) return false;
+    v = on ? std::min(100, v + 20) : std::max(0, v - 20);
+    return true;
+}
+static void Tick() { // o timer para assim que tudo termina de se mover
+    std::vector<INT_PTR> ids = {HIT_START, HIT_PEEK, HIT_CLOCK, HIT_TRAY, HIT_MORE};
+    for (auto& t : g_tasks) ids.push_back(t.id);
+    for (int i = 0; i < WIDGETS; i++) ids.push_back(HIT_WIDGET + i);
+    bool moving = false;
+    HWND fg = GetForegroundWindow();
+    INT_PTR activeId = 0;
+    for (auto& t : g_tasks) if (Has(t, fg)) activeId = t.id;
+    for (INT_PTR id : ids) {
+        moving |= Step(g_lvHover[id], id == g_hover);
+        moving |= Step(g_lvActive[id], id == activeId);
+    }
+    Redraw();
+    if (!moving) KillTimer(g_bar, T_ANIM);
+}
+
+// Redesenha só quando o estado muda, para não gastar CPU à toa
+static void SetMouse(INT_PTR hover, INT_PTR down) {
+    if (hover == g_hover && down == g_down) return;
+    if (down) HidePreview();
+    else if (hover != g_hover) {
+        KillTimer(g_bar, T_PREVIEW); // o popup aberto continua até o mouse sair dele
+        if (hover >= 100) SetTimer(g_bar, T_PREVIEW, IsWindowVisible(g_preview) ? 150 : 400, nullptr);
+    }
+    g_hover = hover; g_down = down;
+    Animate();
+}
+
+static std::wstring KeyOf(INT_PTR id) {
+    for (auto& t : g_tasks) if (t.id == id) return t.key;
+    return L"";
+}
+static void Drag(LPARAM l) {
+    if (g_down < HIT_WIDGET) return;
+    if (!g_dragging && abs(GET_X_LPARAM(l) - g_startX) < GetSystemMetrics(SM_CXDRAG)) return;
+    g_dragging = true;
+    SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+    if (g_down < 100) {
+        INT_PTR over = Hit(l);
+        if (over >= HIT_WIDGET && over < 100) DragWidget((int)g_down - HIT_WIDGET, (int)over - HIT_WIDGET);
+        return;
+    }
+    std::wstring from = KeyOf(g_down), to = KeyOf(Hit(l));
+    if (to.empty()) return;
+    if (!lstrcmpiW(from.c_str(), to.c_str())) { g_lastTarget.clear(); return; }
+    if (to == g_lastTarget) return; // evita ficar trocando de um lado para o outro
+    size_t i = Rank(from), j = Rank(to);
+    if (i >= g_order.size() || j >= g_order.size()) return;
+    std::wstring moved = g_order[i];
+    g_order.erase(g_order.begin() + i);
+    g_order.insert(g_order.begin() + j, moved);
+    g_lastTarget = to;
+    SortTasks();
+    Redraw();
+}
+
+static void Focus(HWND w) {
+    if (IsIconic(w)) ShowWindowAsync(w, SW_RESTORE);
+    SetForegroundWindow(w);
+}
+// Menu do botão "mais": janelas (e fixados) que não couberam nesta barra
+static void MoreMenu() {
+    RECT c; GetClientRect(g_active, &c);
+    Layout(g_active, c.right, c.bottom);
+    std::vector<HWND> wins;
+    std::vector<INT_PTR> pins;
+    HMENU menu = CreatePopupMenu();
+    for (INT_PTR id : g_moreIds)
+        for (auto& t : g_tasks) {
+            if (t.id != id) continue;
+            if (!t.hwnd) { pins.push_back(id); AppendMenuW(menu, MF_STRING, 1000 + pins.size() - 1, t.title.c_str()); }
+            else for (HWND w : Here(t, g_active)) {
+                wchar_t title[120] = L"";
+                GetWindowTextW(w, title, 120);
+                wins.push_back(w);
+                AppendMenuW(menu, MF_STRING | (w == GetForegroundWindow() ? MF_CHECKED : 0), wins.size(), title);
+            }
+        }
+    POINT p; GetCursorPos(&p);
+    SetForegroundWindow(g_bar);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | (g_bottom ? TPM_BOTTOMALIGN : 0), p.x, p.y, 0, g_bar, nullptr);
+    DestroyMenu(menu);
+    if (cmd >= 1000 && cmd - 1000 < (int)pins.size()) Launch(g_pins[pins[cmd - 1000] - 100].lnk);
+    else if (cmd >= 1 && cmd <= (int)wins.size()) Focus(wins[cmd - 1]);
+}
+static void Click(INT_PTR id) {
+    if (id == HIT_START) Keys(VK_LWIN);
+    else if (id == HIT_MORE) MoreMenu();
+    else if (id == HIT_PEEK) Keys(VK_LWIN, 'D'); // mostra a área de trabalho
+    else if (id == HIT_CLOCK) ToggleCalendar();
+    else if (id == HIT_TRAY) OpenTray();
+    else if (id >= HIT_WIDGET && id < 100) WidgetClick(g_active, (int)id - HIT_WIDGET, g_startX);
+    else for (auto& t : g_tasks) {
+        if (t.id != id) continue;
+        auto here = Here(t, g_active);
+        HWND one = here.empty() ? t.hwnd : here[0];
+        if (here.size() > 1) ShowPreview(id); // escolhe a janela no popup
+        else if (!t.hwnd) Launch(g_pins[id - 100].lnk);
+        else if (one == GetForegroundWindow() && !IsIconic(one)) ShowWindowAsync(one, SW_MINIMIZE);
+        else Focus(one);
+        break;
+    }
+    SetTimer(g_bar, T_REFRESH, 150, nullptr);
+}
+
+// ID de apps da Store: o .exe deles não pode (ou não adianta) ser aberto direto
+static std::wstring QueryAppId(HWND h, const std::wstring& exe) {
+    std::wstring app;
+    if (exe.find(L"ApplicationFrameHost.exe") != std::wstring::npos) { // UWP: o ID está na janela
+        const PROPERTYKEY key = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
+        IPropertyStore* store = nullptr;
+        if (SUCCEEDED(SHGetPropertyStoreForWindow(h, __uuidof(IPropertyStore), (void**)&store))) {
+            PROPVARIANT v; PropVariantInit(&v);
+            if (SUCCEEDED(store->GetValue(key, &v)) && v.vt == VT_LPWSTR) app = v.pwszVal;
+            PropVariantClear(&v);
+            store->Release();
+        }
+        return app;
+    }
+    typedef LONG (WINAPI *GetId)(HANDLE, UINT32*, PWSTR); // Terminal, Bloco de Notas etc.
+    static GetId get = (GetId)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetApplicationUserModelId");
+    DWORD pid = 0;
+    GetWindowThreadProcessId(h, &pid);
+    if (HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
+        wchar_t buf[256]; UINT32 n = 256;
+        if (get && !get(p, &n, buf)) app = buf;
+        CloseHandle(p);
+    }
+    return app;
+}
+
+// ShellExecute pode demorar (antivírus, unidade de rede, UAC): roda em thread própria para a
+// barra não ficar parada esperando o programa abrir
+static DWORD WINAPI LaunchThread(LPVOID p) {
+    std::unique_ptr<std::wstring> target((std::wstring*)p);
+    bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
+    SHELLEXECUTEINFOW sei = {sizeof sei};
+    sei.fMask = SEE_MASK_NOASYNC; // a thread não pode terminar antes do lançamento acabar
+    sei.lpFile = target->c_str();
+    sei.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&sei)) MessageBeep(MB_ICONWARNING);
+    if (com) CoUninitialize();
+    return 0;
+}
+static void Launch(const std::wstring& target) {
+    std::wstring* copy = new std::wstring(target);
+    if (HANDLE t = CreateThread(nullptr, 0, LaunchThread, copy, 0, nullptr)) CloseHandle(t);
+    else delete copy;
+}
+
+// Botão do meio: abre outra janela do programa
+static void NewWindow(INT_PTR id) {
+    HidePreview();
+    for (auto& t : g_tasks) {
+        if (t.id != id) continue;
+        // Explorer: abrir o atalho/exe pode só focar a janela existente; Win+E sempre abre outra
+        if (!lstrcmpiW(t.key.substr(t.key.find_last_of(L'\\') + 1).c_str(), L"explorer.exe")) {
+            Keys(VK_LWIN, 'E');
+            SetTimer(g_bar, T_REFRESH, 500, nullptr);
+            break;
+        }
+        std::wstring target; // o atalho fixado preserva os argumentos
+        for (auto& p : g_pins) if (!lstrcmpiW(p.exe.empty() ? p.lnk.c_str() : p.exe.c_str(), t.key.c_str())) target = p.lnk;
+        if (target.empty() && t.hwnd) {
+            std::wstring app = AppIdOf(t.hwnd, t.key);
+            if (!app.empty()) target = L"shell:AppsFolder\\" + app;
+        }
+        if (target.empty()) target = t.key;
+        AllowSetForegroundWindow(ASFW_ANY); // a janela nova pode vir para a frente
+        Launch(target);
+        SetTimer(g_bar, T_REFRESH, 500, nullptr);
+        break;
+    }
+}
+
+// Botão direito num programa
+static void TaskMenu(INT_PTR id) {
+    Task t = {};
+    for (auto& x : g_tasks) if (x.id == id) t = x;
+    if (t.key.empty()) return;
+    std::wstring lnk;
+    for (auto& p : g_pins) if (!lstrcmpiW(p.exe.empty() ? p.lnk.c_str() : p.exe.c_str(), t.key.c_str())) lnk = p.lnk;
+    bool store = t.hwnd && !AppIdOf(t.hwnd, t.key).empty(); // apps da Store: sem fixar
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu, MF_STRING, 1, T(S_NEW_WINDOW));
+    AppendMenuW(menu, lnk.empty() && store ? MF_GRAYED : MF_STRING, 2, lnk.empty() ? T(S_PIN) : T(S_UNPIN));
+    if (t.hwnd) { AppendMenuW(menu, MF_SEPARATOR, 0, nullptr); AppendMenuW(menu, MF_STRING, 3, T(S_CLOSE)); }
+    if (t.group.size() > 1) ModifyMenuW(menu, 3, MF_STRING, 3, T(S_CLOSE_ALL));
+    POINT p; GetCursorPos(&p);
+    SetForegroundWindow(g_bar);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_bar, nullptr);
+    DestroyMenu(menu);
+    if (cmd == 1) NewWindow(id);
+    if (cmd == 3) for (HWND w : t.group) PostMessageW(w, WM_SYSCOMMAND, SC_CLOSE, 0);
+    if (cmd != 2) return;
+    if (!lnk.empty()) DeleteFileW(lnk.c_str());
+    else {
+        wchar_t dir[MAX_PATH]; PinDir(dir);
+        std::wstring name = t.key.substr(t.key.find_last_of(L'\\') + 1);
+        name = name.substr(0, name.find_last_of(L'.'));
+        IShellLinkW* link;
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&link))) {
+            link->SetPath(t.key.c_str());
+            IPersistFile* file;
+            if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, (void**)&file))) {
+                file->Save((std::wstring(dir) + name + L".lnk").c_str(), TRUE);
+                file->Release();
+            }
+            link->Release();
+        }
+    }
+    LoadPins();
+    Refresh();
+}
+
+// ---------- Configurações ----------
+static DWORD Load(const wchar_t* name, DWORD def) {
+    DWORD v, size = sizeof v;
+    return RegGetValueW(HKEY_CURRENT_USER, KEY, name, RRF_RT_REG_DWORD, nullptr, &v, &size) ? def : v;
+}
+static void Save(const wchar_t* name, DWORD v) {
+    RegSetKeyValueW(HKEY_CURRENT_USER, KEY, name, REG_DWORD, &v, sizeof v);
+}
+
+static int B(int v) { return MulDiv(S(v), g_size, 100); }
+static void MakeFonts() { // tamanho da barra mudou: refaz as fontes de todos os DPIs em uso
+    for (auto& f : g_fontSet) { DeleteObject(f.second.bar); DeleteObject(f.second.icon); DeleteObject(f.second.ui); }
+    g_fontSet.clear();
+    UseDpi(g_dpi);
+}
+
+#include "settings.h"
+
+static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == g_shellMsg && g_on) { SetTimer(h, T_REFRESH, 100, nullptr); return 0; }
+    if (m == g_taskbarMsg && h == g_bar) { // o Explorer reiniciou
+        Tray(NIM_ADD);
+        if (w == OWN_BROADCAST) return 0; // aviso enviado por nós mesmos
+        if (g_on) SetTimer(h, T_RESTART, 600, nullptr); // dá tempo ao Explorer de terminar de subir
+        return 0;
+    }
+    switch (m) {
+    case WM_PAINT: Paint(h); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_MOUSEMOVE: {
+        TRACKMOUSEEVENT track = {sizeof track, TME_LEAVE, h, 0};
+        TrackMouseEvent(&track);
+        if (h != g_active) { SetMouse(0, 0); SetActive(h); }
+        SetMouse(Hit(l), g_down);
+        SpotHover(h, GET_X_LPARAM(l));
+        Drag(l);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (h == g_active) SetMouse(0, g_down);
+        if (h == g_spotBar) SpotHover(h, -1);
+        return 0;
+    case WM_MBUTTONUP: {
+        SetActive(h);
+        INT_PTR id = Hit(l);
+        if (id >= 100) NewWindow(id);
+        return 0;
+    }
+    case WM_LBUTTONDOWN:
+        if (g_trayWin && (h != g_active || Hit(l) != HIT_TRAY)) DestroyWindow(g_trayWin);
+        SetActive(h); g_startX = GET_X_LPARAM(l); g_lastTarget.clear(); g_lastW = -1;
+        SetCapture(h); SetMouse(Hit(l), Hit(l));
+        return 0;
+    case WM_LBUTTONUP: { // só vale se soltar sobre o mesmo botão
+        INT_PTR down = g_down, up = Hit(l);
+        bool dragged = g_dragging;
+        ReleaseCapture();
+        SetMouse(up, 0);
+        if (dragged) { SaveOrder(); SaveWidgetOrder(); }
+        else if (down && down == up) Click(down);
+        return 0;
+    }
+    case WM_CAPTURECHANGED: g_dragging = false; SetMouse(g_hover, 0); Redraw(); return 0;
+    case WM_TIMER:
+        // a bandeja do Explorer pode voltar para a frente da nossa (ex.: ao abrir o Iniciar, que
+        // também muda o foco): reafirma aqui e a cada minuto, em vez de a cada 400 ms
+        if (w == T_REFRESH) { KillTimer(h, T_REFRESH); RaiseTrayHost(); Refresh(); }
+        else if (w == T_CLOCK) { RaiseTrayHost(); if (g_glass) WallpaperChanged(); Redraw(); ArmClock(); } // apresentação de slides: só refaz o fundo se o papel de parede mudou
+        else if (w == T_REBUILD) { KillTimer(h, T_REBUILD); if (g_on) RebuildBars(); }
+        else if (w == T_RESTART) { KillTimer(h, T_RESTART); if (g_on) { SetOn(false); SetOn(true); } }
+        else if (w == T_GLASS) { for (HWND b : g_bars) { auto it = g_back.find(b); if (it == g_back.end() || GlassOn(b) != it->second.on) InvalidateRect(b, nullptr, FALSE); } }
+        else if (w == T_PREVIEW) { KillTimer(h, T_PREVIEW); ShowPreview(g_hover); }
+        else if (w == T_LEAVE) {
+            POINT p; GetCursorPos(&p);
+            if (WindowFromPoint(p) != g_preview && g_hover != g_previewId) HidePreview();
+        }
+        else if (w == T_ANIM) Tick();
+        else if (w == T_SAMPLE) Sample();
+        return 0;
+    case WM_SETTINGCHANGE: // papel de parede alterado (este aviso chega o tempo todo por outros motivos)
+        if (g_on && g_glass && w == SPI_SETDESKWALLPAPER && WallpaperChanged()) Redraw();
+        return 0;
+    case WM_BACKDROP: BackdropDone((BackdropJob*)l); return 0;
+    case WM_POLLED: if (g_on) { SyncVolume(); Redraw(); if (g_panel) InvalidateRect(g_panel, nullptr, FALSE); LyricsPolled(); } return 0;
+    case WM_TIMECHANGE: if (g_on) { Redraw(); ArmClock(); } return 0;
+    case WM_DPICHANGED: // escala de um monitor mudou, ou a barra foi para um monitor com outra escala
+        if (g_on) SetTimer(g_bar, T_REBUILD, 300, nullptr);
+        return 0;
+    case WM_DISPLAYCHANGE: // monitor ligado, desligado ou alterado (chega várias vezes seguidas)
+        if (h == g_bar && g_on) SetTimer(h, T_REBUILD, 500, nullptr);
+        return 0;
+    case WM_APPBAR:
+        if (w == ABN_POSCHANGED) Position(h);
+        if (w == ABN_FULLSCREENAPP) // sai da frente de jogos e vídeos em tela cheia
+            SetWindowPos(h, l ? HWND_BOTTOM : HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return 0;
+    case WM_HOTKEY: SetOn(!g_on); return 0;
+    case WM_TRAY:
+        if (l == WM_LBUTTONUP) SetOn(!g_on);
+        if (l == WM_RBUTTONUP) ShowMenu();
+        return 0;
+    case WM_RBUTTONUP: {
+        SetActive(h);
+        HidePreview();
+        INT_PTR id = Hit(l);
+        if (id >= 100) TaskMenu(id); else ShowMenu();
+        return 0;
+    }
+    case WM_MOUSEWHEEL: { // rolar sobre o widget de volume
+        POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        ScreenToClient(h, &p);
+        RECT c; GetClientRect(h, &c);
+        if (WidgetHit(p.x, c.right) == HIT_WIDGET + W_VOL) { Volume(GET_WHEEL_DELTA_WPARAM(w) > 0 ? 2 : -2); Redraw(); }
+        return 0;
+    }
+    case WM_ENDSESSION: if (w && h == g_bar) SetOn(false); return 0;
+    case WM_COMMAND:
+        if (LOWORD(w) == ID_TOGGLE) SetOn(!g_on);
+        if (LOWORD(w) == ID_EXIT) DestroyWindow(h);
+        if (LOWORD(w) == ID_SETTINGS) OpenSettings(0);
+        if (LOWORD(w) == ID_TASKMGR) ShellExecuteW(nullptr, nullptr, L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        if (LOWORD(w) == ID_WIDGETS) OpenSettings(1);
+        return 0;
+    case WM_DESTROY: FreeSurface(h); g_back.erase(h); if (h != g_bar) return 0; SetOn(false); Tray(NIM_DELETE); PostQuitMessage(0); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// Quem usava o BarraWidgets não perde nada: configurações, fixados e início automático
+// passam para o nome novo na primeira execução.
+static void MigrateOldName() {
+    HKEY old;
+    if (!RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\BarraWidgets", 0, KEY_READ, &old)) {
+        HKEY neu; DWORD disp = 0;
+        if (!RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\VoidBar", 0, nullptr, 0, KEY_ALL_ACCESS, nullptr, &neu, &disp)) {
+            if (disp == REG_CREATED_NEW_KEY) RegCopyTreeW(old, nullptr, neu);
+            RegCloseKey(neu);
+        }
+        RegCloseKey(old);
+        RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\BarraWidgets");
+    }
+    wchar_t from[MAX_PATH], to[MAX_PATH];
+    ExpandEnvironmentStringsW(L"%APPDATA%\\BarraWidgets", from, MAX_PATH);
+    ExpandEnvironmentStringsW(L"%APPDATA%\\VoidBar", to, MAX_PATH);
+    if (GetFileAttributesW(from) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(to) == INVALID_FILE_ATTRIBUTES)
+        MoveFileW(from, to);
+    if (!RegGetValueW(HKEY_CURRENT_USER, RUN, L"BarraWidgets", RRF_RT_REG_SZ, nullptr, nullptr, nullptr)) {
+        RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, L"BarraWidgets");
+        SetAutoStart(true);
+    }
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
+    if (!wcsncmp(cmd, L"--vigia ", 8)) {
+        HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, wcstoul(cmd + 8, nullptr, 10));
+        if (parent) { WaitForSingleObject(parent, INFINITE); RestoreNative(); }
+        return 0;
+    }
+    CreateMutexW(nullptr, TRUE, L"VoidBar_unica");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) return 0;
+    if (HANDLE oldInstance = OpenMutexW(SYNCHRONIZE, FALSE, L"BarraWidgets_unica")) { // versão antiga ainda aberta
+        CloseHandle(oldInstance);
+        SetLanguage((int)Load(L"Idioma", 0));
+        MessageBoxW(nullptr, T(S_OLD_RUNNING),
+                    L"VoidBar", MB_ICONINFORMATION);
+        return 0;
+    }
+    MigrateOldName();
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_DATE_CLASSES};
+    InitCommonControlsEx(&icc);
+    StartWatchdog();
+    // DPI por monitor (v2) vem do manifesto; este é só o valor de reserva
+    HDC dc = GetDC(nullptr); g_sysDpi = g_dpi = GetDeviceCaps(dc, LOGPIXELSY); ReleaseDC(nullptr, dc);
+    g_dpi = DpiOf(nullptr); // monitor principal
+    WNDCLASSW wc = {};
+    wc.lpfnWndProc = Proc; wc.hInstance = inst; wc.lpszClassName = L"VoidBar";
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1)); // voidbar.ico
+    RegisterClassW(&wc);
+    WNDCLASSW cfg = {};
+    cfg.lpfnWndProc = SettingsProc; cfg.hInstance = inst; cfg.lpszClassName = L"VoidBarConfig";
+    cfg.hCursor = wc.hCursor; cfg.hIcon = wc.hIcon; cfg.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    RegisterClassW(&cfg);
+    g_labels = Load(L"Rotulos", 1) != 0;
+    g_color = Load(L"Cor", DEFAULT_COLOR);
+    g_bottom = Load(L"Rodape", 0) != 0;
+    g_anim = Load(L"Animacoes", 1) != 0;
+    g_size = Load(L"Tamanho", 100);
+    g_glass = Load(L"Vidro", 0) != 0;
+    g_deskOnly = Load(L"VidroDesktop", 0) != 0;
+    g_blur = Load(L"Desfoque", 2) % 3;
+    g_opacity = Load(L"Opacidade", 1) % 3;
+    SetLanguage((int)Load(L"Idioma", 0));
+    MakeFonts();
+    g_shellMsg = RegisterWindowMessageW(L"SHELLHOOK");
+    g_taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    g_bar = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, wc.lpszClassName,
+                            L"VoidBar", WS_POPUP, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    cfg.lpfnWndProc = PreviewProc; cfg.lpszClassName = L"VoidBarPreview";
+    RegisterClassW(&cfg);
+    cfg.lpfnWndProc = CalProc; cfg.lpszClassName = L"VoidBarCal";
+    RegisterClassW(&cfg);
+    g_preview = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"VoidBarPreview", L"",
+                                WS_POPUP | WS_BORDER, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    g_bars = {g_bar};
+    g_active = g_bar;
+    LoadOrder();
+    InitWidgets();
+    Tray(NIM_ADD);
+    RegisterHotKey(g_bar, 1, MOD_CONTROL | MOD_ALT, 'B');
+    SetOn(true);
+    if (!Load(L"BoasVindas", 0)) { Save(L"BoasVindas", 1); OpenSettings(3); }
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (g_settings && IsDialogMessageW(g_settings, &msg)) continue;
+        TranslateMessage(&msg); DispatchMessageW(&msg);
+    }
+    return 0;
+}
