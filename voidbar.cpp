@@ -1,5 +1,3 @@
-// VoidBar - barra de tarefas leve em C++ / Win32 puro
-// Alvo Windows 10: sem isto alguns MinGW escondem APIs como IDesktopWallpaper
 #undef _WIN32_WINNT
 #undef WINVER
 #undef NTDDI_VERSION

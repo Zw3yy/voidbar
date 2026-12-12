@@ -1,10 +1,8 @@
-// Textos da interface em cada idioma. Incluído por voidbar.cpp.
-//
-// Para adicionar um idioma:
-//   1. acrescente uma linha em LANGUAGES (nome no próprio idioma e o código LANG_* do Windows);
-//   2. acrescente uma coluna, na mesma posição, em cada linha de STRINGS.
-// Se faltar uma coluna em alguma linha, o compilador avisa (número errado de argumentos da macro).
-// Os textos ficam no próprio .exe: não há arquivo para carregar nem memória extra.
+// para adicionar um idioma:
+//   1 - acrescente uma linha em LANGUAGES (nome no proprio idioma e o código LANG_* do windows);
+//   2 - acrescente uma coluna, na mesma posição, em cada linha de STRINGS
+// se faltar uma coluna em alguma linha, o compilador avisa (numero errado de argumentos da macro)
+// os textos ficam no proprio .exe, nao tem arquivo para carregar nem memória extra
 
 #define LANGUAGES(X)                       \
     X(L"Português", LANG_PORTUGUESE)       \

@@ -1,6 +1,4 @@
-// Bandeja própria. Uma janela "Shell_TrayWnd" invisível recebe os ícones que os programas
-// registram e repassa tudo ao Explorer. Incluído por voidbar.cpp.
-struct IconData { // formato enviado pelo Shell_NotifyIcon (identificadores sempre em 32 bits)
+struct IconData {
     DWORD cbSize, hWnd, uID, uFlags, uCallbackMessage, hIcon; WCHAR szTip[128];
     DWORD dwState, dwStateMask; WCHAR szInfo[256]; DWORD uVersion; WCHAR szInfoTitle[64];
     DWORD dwInfoFlags; GUID guidItem; DWORD hBalloonIcon;
@@ -8,11 +6,10 @@ struct IconData { // formato enviado pelo Shell_NotifyIcon (identificadores semp
 struct TrayIcon { HWND hwnd; UINT id, callback, version; GUID guid; HICON icon; std::wstring tip; bool hidden; };
 static std::vector<TrayIcon> g_icons;
 static int g_iconHover = -1;
-static DWORD g_iconPid; // programa do último ícone clicado no painel
+static DWORD g_iconPid;
 static HWINEVENTHOOK g_trayFgHook;
 static const WPARAM OWN_BROADCAST = 0xBA44A;
 
-// Os ícones são registrados pela thread do host (abaixo) e lidos pela da interface
 static CRITICAL_SECTION g_iconLock;
 static bool g_iconLockInit;
 struct IconGuard {
@@ -20,7 +17,7 @@ struct IconGuard {
     ~IconGuard() { LeaveCriticalSection(&g_iconLock); }
 };
 
-static HWND NativeTray() { // a barra do Explorer, nunca a nossa (de nenhuma thread deste processo)
+static HWND NativeTray() {
     DWORD me = GetCurrentProcessId();
     for (HWND h = nullptr; (h = FindWindowExW(nullptr, h, L"Shell_TrayWnd", nullptr));) {
         DWORD pid = 0;
@@ -53,42 +50,39 @@ static void Store(DWORD op, const IconData& d) {
         t.hwnd = owner; t.id = d.uID;
         if (d.uFlags & NIF_GUID) t.guid = d.guidItem;
         if (d.uFlags & NIF_MESSAGE) t.callback = d.uCallbackMessage;
-        if (d.uFlags & NIF_ICON) { // cópia própria: o programa pode destruir o original
+        if (d.uFlags & NIF_ICON) {
             DestroyIcon(t.icon);
             t.icon = CopyIcon((HICON)Handle(d.hIcon));
         }
         if (d.uFlags & NIF_TIP) t.tip.assign(d.szTip, wcsnlen(d.szTip, 128));
         if ((d.uFlags & NIF_STATE) && (d.dwStateMask & NIS_HIDDEN)) t.hidden = (d.dwState & NIS_HIDDEN) != 0;
     }
-    if (g_trayWin) PostMessageW(g_trayWin, WM_APP, 0, 0); // pede o redesenho à thread da interface
+    if (g_trayWin) PostMessageW(g_trayWin, WM_APP, 0, 0);
 }
 
 static LRESULT CALLBACK HostProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_COPYDATA) {
         COPYDATASTRUCT* c = (COPYDATASTRUCT*)l;
         if (c && c->dwData == 1 && c->cbData >= 8 + offsetof(IconData, szTip)) {
-            const DWORD* head = (const DWORD*)c->lpData; // assinatura, operação, dados
+            const DWORD* head = (const DWORD*)c->lpData;
             IconData d = {};
             memcpy(&d, head + 2, std::min((size_t)c->cbData - 8, sizeof d));
             Store(head[1], d);
         }
     }
     if (m == WM_COPYDATA || m == WM_ACTIVATEAPP || m == WM_COMMAND || (m >= WM_USER && m < 0xC000)) {
-        DWORD_PTR result = 0; // o Explorer continua recebendo tudo (inclusive reserva de espaço)
-        // Esta thread só atende a bandeja, então esperar o Explorer não congela a barra. Mesmo
-        // assim o limite é curto: quem registrou o ícone fica esperando por nós.
+        DWORD_PTR result = 0;
         if (HWND native = NativeTray()) SendMessageTimeoutW(native, m, w, l, SMTO_ABORTIFHUNG, 500, &result);
         return (LRESULT)result;
     }
     return DefWindowProcW(h, m, w, l);
 }
 
-static void RaiseTrayHost() { // os programas falam com a "Shell_TrayWnd" mais ao topo
+static void RaiseTrayHost() {
     if (g_host && FindWindowW(L"Shell_TrayWnd", nullptr) != g_host)
         SetWindowPos(g_host, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
 }
 
-// ---------- Painel ----------
 static std::vector<int> Visible() {
     IconGuard lock;
     for (size_t i = g_icons.size(); i--;)
@@ -108,14 +102,11 @@ static void Notify(const TrayIcon& t, UINT msg) {
 static LRESULT CALLBACK TrayPanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     const int cell = B(32), cols = 6;
     if (m == WM_APP) { InvalidateRect(h, nullptr, FALSE); return 0; }
-    // a thread do host pode alterar a lista enquanto desenhamos ou tratamos o clique
     std::unique_ptr<IconGuard> lock;
     if (m == WM_PAINT || (m >= WM_MOUSEFIRST && m <= WM_MOUSELAST)) lock.reset(new IconGuard);
     std::vector<int> list = Visible();
     int x = GET_X_LPARAM(l) / cell, y = GET_Y_LPARAM(l) / cell;
     int at = x < cols && y * cols + x < (int)list.size() ? y * cols + x : -1;
-    // Clicar num ícone deixa o programa dele em primeiro plano (menu ou janela): o painel fica
-    // aberto. Fecha quando outra janela vai para o primeiro plano, como a área de trabalho.
     if (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) PostMessageW(h, WM_APP + 1, 0, 0);
     if (m == WM_APP + 1) {
         HWND fg = GetForegroundWindow();
@@ -133,7 +124,7 @@ static LRESULT CALLBACK TrayPanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m >= WM_LBUTTONDOWN && m <= WM_MBUTTONDBLCLK && at >= 0) {
         TrayIcon t = g_icons[list[at]];
         DWORD pid = 0; GetWindowThreadProcessId(t.hwnd, &pid);
-        AllowSetForegroundWindow(pid); // deixa o programa abrir o menu ou a janela
+        AllowSetForegroundWindow(pid);
         g_iconPid = pid;
         Notify(t, m);
         if (t.version >= 3 && m == WM_LBUTTONUP) Notify(t, NIN_SELECT);
@@ -161,11 +152,10 @@ static LRESULT CALLBACK TrayPanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return 0;
 }
 
-// Com o painel aberto e já inativo, a troca de primeiro plano é o único sinal de clique fora dele
 static void CALLBACK OnTrayForeground(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD) {
     if (g_trayWin) PostMessageW(g_trayWin, WM_APP + 1, 0, 0);
 }
-static void OpenTray() { // o botão só cria ou destrói o painel
+static void OpenTray() {
     if (g_trayWin) { DestroyWindow(g_trayWin); return; }
     g_iconHover = -1;
     int rows = std::max(1, ((int)Visible().size() + 5) / 6);
@@ -179,9 +169,6 @@ static void OpenTray() { // o botão só cria ou destrói o painel
                                    0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 }
 
-// A janela "Shell_TrayWnd" falsa vive numa thread só dela. Antes ficava na thread da interface:
-// qualquer pausa da barra (calcular fundo, consultar áudio...) deixava parados todos os programas
-// que registram ícones, e o próprio Explorer, que esperavam a resposta.
 static HANDLE g_hostThread, g_hostReady;
 enum { WM_HOSTQUIT = WM_APP + 9 };
 
@@ -222,7 +209,6 @@ static void StartTrayHost() {
     WaitForSingleObject(g_hostReady, 3000);
     CloseHandle(g_hostReady); g_hostReady = nullptr;
     RaiseTrayHost();
-    // mesmo aviso de "Explorer reiniciou": os programas registram os ícones de novo
     SendNotifyMessageW(HWND_BROADCAST, g_taskbarMsg, OWN_BROADCAST, 0);
 }
 static void StopTrayHost() {
@@ -235,7 +221,7 @@ static void StopTrayHost() {
         g_hostThread = nullptr;
     }
     g_host = nullptr;
-    IconGuard lock; // ícones antigos não valem para a próxima sessão: os programas registram de novo
+    IconGuard lock;
     for (auto& t : g_icons) DestroyIcon(t.icon);
     g_icons.clear();
 }

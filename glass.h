@@ -1,10 +1,8 @@
-// Transparência e desfoque: a barra desenha o trecho do papel de parede que está atrás dela.
 #include <gdiplus.h>
 
 static bool g_glass, g_deskOnly, g_glassNow;
 static int g_blur = 2, g_opacity = 1;
 enum { WM_BACKDROP = WM_APP + 3 };
-// gen: versão do papel de parede com que o fundo foi feito; pending: já há um cálculo em andamento
 struct Backdrop { std::vector<DWORD> px; RECT rc; COLORREF color; int blur, opacity; bool on, pending; int w, h; unsigned gen; };
 static std::map<HWND, Backdrop> g_back;
 static unsigned g_wallGen = 1;
@@ -12,7 +10,7 @@ static std::wstring g_wallSig;
 
 static bool GlassOn(HWND h) {
     if (!g_glass) return false;
-    if (g_deskOnly) // opaca só com janela maximizada neste monitor
+    if (g_deskOnly)
         for (auto& t : g_tasks) for (HWND w : t.group)
             if (!IsIconic(w) && IsZoomed(w) &&
                 MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST) == MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST))
@@ -20,11 +18,10 @@ static bool GlassOn(HWND h) {
     return true;
 }
 
-// Desenha em g o papel de parede do monitor mon (coordenadas de tela)
 static void Wallpaper(Gdiplus::Graphics& g, RECT mon) {
     IDesktopWallpaper* desk = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(DesktopWallpaper), nullptr, CLSCTX_ALL, __uuidof(IDesktopWallpaper), (void**)&desk))) return;
-    g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear); // o resultado é desfocado de qualquer jeito
+    g.SetInterpolationMode(Gdiplus::InterpolationModeBilinear);
     COLORREF solid = 0;
     desk->GetBackgroundColor(&solid);
     g.Clear(Gdiplus::Color(255, GetRValue(solid), GetGValue(solid), GetBValue(solid)));
@@ -37,7 +34,7 @@ static void Wallpaper(Gdiplus::Graphics& g, RECT mon) {
         RECT r;
         if (FAILED(desk->GetMonitorDevicePathAt(i, &id))) continue;
         if (SUCCEEDED(desk->GetMonitorRECT(id, &r)) && EqualRect(&r, &mon) && SUCCEEDED(desk->GetWallpaper(id, &file))) {
-            Gdiplus::Image img(file, FALSE); // sem gerenciamento de cor embutido: bem mais rápido
+            Gdiplus::Image img(file, FALSE);
             int iw = img.GetWidth(), ih = img.GetHeight();
             if (mode == DWPOS_SPAN)
                 r = {GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN),
@@ -64,7 +61,6 @@ static void Wallpaper(Gdiplus::Graphics& g, RECT mon) {
     desk->Release();
 }
 
-// Média móvel ao longo de linhas (ou colunas); três passadas dão um desfoque suave
 static void BlurPass(std::vector<DWORD>& px, int lines, int len, int lineStep, int step, int r) {
     std::vector<DWORD> src(len);
     for (int l = 0; l < lines; l++) {
@@ -85,8 +81,6 @@ static void BlurPass(std::vector<DWORD>& px, int lines, int len, int lineStep, i
     }
 }
 
-// Assinatura do papel de parede (arquivo, data de modificação, modo, cor). Ler isto custa
-// milissegundos; decodificar a imagem custa centenas. Só refazemos o fundo se a assinatura mudar.
 static std::wstring WallpaperSignature() {
     IDesktopWallpaper* desk = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(DesktopWallpaper), nullptr, CLSCTX_ALL, __uuidof(IDesktopWallpaper), (void**)&desk))) return L"";
@@ -112,7 +106,7 @@ static std::wstring WallpaperSignature() {
     desk->Release();
     return sig;
 }
-// true (e invalida os fundos prontos) apenas se o papel de parede realmente mudou
+
 static bool WallpaperChanged() {
     std::wstring now = WallpaperSignature();
     if (now.empty() || now == g_wallSig) return false;
@@ -121,7 +115,6 @@ static bool WallpaperChanged() {
     return true;
 }
 
-// Tudo o que o cálculo do fundo precisa, copiado para não depender do estado da interface
 struct BackdropJob {
     HWND h; RECT bar, mon; COLORREF color; int blur, opacity, width, height, r, alpha; unsigned gen;
     std::vector<DWORD> out;
@@ -151,8 +144,6 @@ static void BuildBackdrop(BackdropJob& j) {
         }
 }
 
-// Roda fora da thread da interface: decodificar o papel de parede travava a barra (e, por
-// tabela, os programas que falam com a bandeja)
 static DWORD WINAPI BackdropThread(LPVOID p) {
     BackdropJob* j = (BackdropJob*)p;
     bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED));
@@ -162,8 +153,6 @@ static DWORD WINAPI BackdropThread(LPVOID p) {
     return 0;
 }
 
-// Devolve o último fundo pronto (pode estar vazio ou antigo) e, se ele não vale mais,
-// calcula o novo em segundo plano; quando termina, a barra é redesenhada.
 static const std::vector<DWORD>& BackdropFor(HWND h, int width, int height) {
     static ULONG_PTR token;
     if (!token) { Gdiplus::GdiplusStartupInput in; Gdiplus::GdiplusStartup(&token, &in, nullptr); }
@@ -182,7 +171,7 @@ static const std::vector<DWORD>& BackdropFor(HWND h, int width, int height) {
     else delete j;
     return b.px;
 }
-// Chamado pela janela quando o cálculo termina
+
 static void BackdropDone(BackdropJob* j) {
     auto it = g_back.find(j->h);
     if (g_on && it != g_back.end()) {

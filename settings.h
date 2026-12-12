@@ -1,4 +1,3 @@
-// Janela única de configurações, desenhada com o tema da barra. Incluído por voidbar.cpp.
 static const wchar_t* RUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static int g_tab;
 struct Item { RECT r; const wchar_t* text; int act; bool on, toggle; };
@@ -12,7 +11,6 @@ static void SetAutoStart(bool on) {
     RegSetKeyValueW(HKEY_CURRENT_USER, RUN, L"VoidBar", REG_SZ, exe, (lstrlenW(exe) + 1) * sizeof(wchar_t));
 }
 
-// A mesma lista serve para desenhar e para saber onde foi o clique
 static std::vector<Item> Items() {
     std::vector<Item> v;
     int y = 54;
@@ -42,7 +40,6 @@ static std::vector<Item> Items() {
         for (int i = 0; i < WIDGETS; i++) sw(T(g_widgets[i].name), 100 + i, g_widgets[i].on);
     } else if (g_tab == 2) {
         sw(T(S_AUTOSTART), 14, AutoStart());
-        // idioma: uma linha para o rótulo e outra para as opções (os nomes não cabem ao lado)
         add(16, 368, T(S_LANGUAGE), 0, false, false); y += 34;
         for (int i = 0, n = LANG_COUNT + 1, w = 368 / n; i < n; i++)
             add(16 + i * w, w - 4, i ? g_langNames[i - 1] : T(S_LANG_AUTO), 70 + i, g_langChoice == i, false);
@@ -72,7 +69,7 @@ static void Apply(HWND h, int a) {
         cc.lpCustColors = custom; cc.Flags = CC_RGBINIT | CC_FULLOPEN;
         if (ChooseColorW(&cc)) g_color = cc.rgbResult;
     } else if (a == 61) g_color = DEFAULT_COLOR;
-    else if (a >= 70 && a <= 70 + LANG_COUNT) { // idioma: textos novos em tudo que está aberto
+    else if (a >= 70 && a <= 70 + LANG_COUNT) {
         SetLanguage(a - 70);
         Save(L"Idioma", g_langChoice);
         SetWindowTextW(h, T(S_SETTINGS_TITLE));
@@ -98,7 +95,7 @@ static void TitleTheme(HWND h) {
 
 static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) g_settings = nullptr;
-    if (m == WM_COMMAND && LOWORD(w) == IDCANCEL) { DestroyWindow(h); return 0; } // Esc
+    if (m == WM_COMMAND && LOWORD(w) == IDCANCEL) { DestroyWindow(h); return 0; }
     if (m == WM_ERASEBKGND) return 1;
     if (m == WM_LBUTTONUP) {
         POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
