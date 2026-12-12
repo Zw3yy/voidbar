@@ -1,15 +1,17 @@
+// textos da interface em cada idioma. incluido por voidbar.cpp.
+//
 // para adicionar um idioma:
-//   1 - acrescente uma linha em LANGUAGES (nome no proprio idioma e o código LANG_* do windows);
-//   2 - acrescente uma coluna, na mesma posição, em cada linha de STRINGS
-// se faltar uma coluna em alguma linha, o compilador avisa (numero errado de argumentos da macro)
-// os textos ficam no proprio .exe, nao tem arquivo para carregar nem memória extra
+//   1. acrescente uma linha em languages (nome no proprio idioma e o codigo lang_* do windows);
+//   2. acrescente uma coluna, na mesma posicao, em cada linha de strings.
+// se faltar uma coluna em alguma linha, o compilador avisa (numero errado de argumentos da macro).
+// os textos ficam no proprio .exe: nao ha arquivo para carregar nem memoria extra.
 
 #define LANGUAGES(X)                       \
     X(L"Português", LANG_PORTUGUESE)       \
     X(L"English", LANG_ENGLISH)            \
     X(L"Español", LANG_SPANISH)
 
-//  id                 Português (Brasil)                         English                                   Español
+//  id                 portugues (brasil)                         english                                   espanol
 #define STRINGS(X) \
     X(S_PAUSE,          L"Pausar",                                L"Pause",                                 L"Pausar") \
     X(S_RESUME,         L"Ligar",                                 L"Resume",                                L"Reanudar") \
@@ -54,6 +56,7 @@
     X(S_PICK,           L"Escolher...",                           L"Choose...",                             L"Elegir...") \
     X(S_DEFAULT,        L"Padrão",                                L"Default",                               L"Predeterminado") \
     X(S_AUTOSTART,      L"Iniciar com o Windows",                 L"Start with Windows",                    L"Iniciar con Windows") \
+    X(S_PER_MONITOR,    L"Cada monitor só com as suas janelas",   L"Each monitor shows only its windows",   L"Cada monitor solo con sus ventanas") \
     X(S_LANGUAGE,       L"Idioma",                                L"Language",                              L"Idioma") \
     X(S_LANG_AUTO,      L"Automático",                            L"Automatic",                             L"Automático") \
     X(S_HELP_0,         L"Bem-vindo! Alguns atalhos úteis:",      L"Welcome! A few useful shortcuts:",      L"¡Bienvenido! Algunos atajos útiles:") \
@@ -105,8 +108,8 @@ static const wchar_t* const g_strings[STRING_COUNT][LANG_COUNT] = {STRINGS(LANG_
 #undef LANG_NAME
 #undef LANG_CODE
 
-static int g_lang;        // idioma em uso (índice em LANGUAGES)
-static int g_langChoice;  // 0 = o do Windows; 1.. = LANGUAGES escolhido nas configurações
+static int g_lang;        // idioma em uso (indice em languages)
+static int g_langChoice;  // 0 = o do windows; 1.. = languages escolhido nas configuracoes
 static const wchar_t* T(StringId id) { return g_strings[id][g_lang]; }
 
 static void SetLanguage(int choice) {
@@ -114,6 +117,6 @@ static void SetLanguage(int choice) {
     if (g_langChoice) { g_lang = g_langChoice - 1; return; }
     WORD primary = PRIMARYLANGID(GetUserDefaultUILanguage());
     g_lang = 0;
-    for (int i = 0; i < LANG_COUNT; i++) if (g_langCodes[i] == LANG_ENGLISH) g_lang = i; // se o do Windows não estiver na lista
+    for (int i = 0; i < LANG_COUNT; i++) if (g_langCodes[i] == LANG_ENGLISH) g_lang = i; // se o do windows nao estiver na lista
     for (int i = 0; i < LANG_COUNT; i++) if (g_langCodes[i] == primary) g_lang = i;
 }

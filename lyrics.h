@@ -1,3 +1,7 @@
+// letra da musica que esta tocando (spotify, youtube etc.). incluido no fim de extras.h.
+// fonte: lrclib (lrclib.net), servico gratuito e aberto de letras sincronizadas.
+// so busca quando o popup da letra esta aberto, uma vez por faixa, e guarda o resultado na
+// memoria. a winhttp so e carregada na primeira busca; nada roda com o popup fechado.
 #include <winhttp.h>
 
 enum { WM_LYRICS = WM_APP + 6 };
@@ -9,13 +13,14 @@ struct Lyrics {
 struct LyricsJob { std::wstring title, artist, album; int seconds; std::shared_ptr<Lyrics> out; };
 
 static HWND g_lyrWnd;
-static volatile HWND g_lyrNotify;
-static CRITICAL_SECTION g_lyrLock;
-static std::map<std::wstring, std::shared_ptr<Lyrics>> g_lyrCache;
+static volatile HWND g_lyrNotify;        // lido pela thread da busca
+static CRITICAL_SECTION g_lyrLock;      // protege o conteudo de cada lyrics
+static std::map<std::wstring, std::shared_ptr<Lyrics>> g_lyrCache; // so a thread da interface
 static volatile LONG g_lyrBusy;
-static int g_lyrScroll, g_lyrMax, g_lyrCenter;
-static std::wstring g_lyrKey;
+static int g_lyrScroll, g_lyrMax, g_lyrCenter; // g_lyrmax: rolagem maxima da letra sem tempo
+static std::wstring g_lyrKey;           // faixa mostrada no popup
 
+// ---------- rede (winhttp carregada sob demanda) ----------
 static std::string HttpGet(const std::wstring& path, DWORD& status) {
     static HMODULE m = LoadLibraryW(L"winhttp.dll");
     std::string body;
@@ -27,8 +32,8 @@ static std::string HttpGet(const std::wstring& path, DWORD& status) {
     LYR_FN(WinHttpCloseHandle); LYR_FN(WinHttpSetTimeouts);
 #undef LYR_FN
     if (!WinHttpOpen_ || !WinHttpCloseHandle_) return body;
-    const wchar_t* agent = L"VoidBar/1.0 (barra de tarefas para Windows)";
-    HINTERNET s = WinHttpOpen_(agent, 4 /* WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY (8.1+) */, nullptr, nullptr, 0);
+    const wchar_t* agent = L"VoidBar/1.0 (barra de tarefas para Windows)"; // o lrclib pede um nome de cliente
+    HINTERNET s = WinHttpOpen_(agent, 4 /* winhttp_access_type_automatic_proxy (8.1+) */, nullptr, nullptr, 0);
     if (!s) s = WinHttpOpen_(agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!s) return body;
     WinHttpSetTimeouts_(s, 5000, 5000, 8000, 8000);
@@ -45,7 +50,7 @@ static std::string HttpGet(const std::wstring& path, DWORD& status) {
     WinHttpCloseHandle_(s);
     return body;
 }
-static std::wstring UrlArg(const std::wstring& s) {
+static std::wstring UrlArg(const std::wstring& s) { // utf-8 + %xx
     int n = WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0, nullptr, nullptr);
     std::string u(n, 0);
     WideCharToMultiByte(CP_UTF8, 0, s.c_str(), (int)s.size(), &u[0], n, nullptr, nullptr);
@@ -57,13 +62,14 @@ static std::wstring UrlArg(const std::wstring& s) {
     return out;
 }
 
+// ---------- json minimo: so o que o lrclib devolve ----------
 static void PutUtf8(std::string& o, unsigned cp) {
     if (cp < 0x80) o += (char)cp;
     else if (cp < 0x800) { o += (char)(0xC0 | cp >> 6); o += (char)(0x80 | (cp & 63)); }
     else if (cp < 0x10000) { o += (char)(0xE0 | cp >> 12); o += (char)(0x80 | (cp >> 6 & 63)); o += (char)(0x80 | (cp & 63)); }
     else { o += (char)(0xF0 | cp >> 18); o += (char)(0x80 | (cp >> 12 & 63)); o += (char)(0x80 | (cp >> 6 & 63)); o += (char)(0x80 | (cp & 63)); }
 }
-
+// primeiro campo "name" com valor texto (ignora os que sao null); false se nao houver
 static bool JsonText(const std::string& j, const char* name, std::wstring& out) {
     std::string key = std::string("\"") + name + "\"";
     for (size_t at = j.find(key); at != std::string::npos; at = j.find(key, at + 1)) {
@@ -94,6 +100,7 @@ static bool JsonText(const std::string& j, const char* name, std::wstring& out) 
     return false;
 }
 
+// ---------- lrc: "[mm:ss.xx] texto", as vezes varios tempos na mesma linha ----------
 static void ParseLrc(const std::wstring& lrc, std::vector<std::pair<int, std::wstring>>& out) {
     size_t p = 0;
     while (p <= lrc.size()) {
@@ -119,11 +126,11 @@ static void ParseLrc(const std::wstring& lrc, std::vector<std::pair<int, std::ws
             }
             i = close + 1;
         }
-        if (times.empty()) continue;
+        if (times.empty()) continue; // marcas como [ar:...] ou linha sem tempo
         std::wstring text = line.substr(i);
         while (!text.empty() && iswspace(text.back())) text.pop_back();
         while (!text.empty() && iswspace(text[0])) text.erase(0, 1);
-        if (text.empty()) text = L"♪";
+        if (text.empty()) text = L"♪"; // trecho instrumental
         for (int t : times) out.push_back({t, text});
     }
     std::stable_sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.first < b.first; });
@@ -158,7 +165,10 @@ static DWORD WINAPI LyricsThread(LPVOID p) {
     if (job->seconds > 0) get += L"&duration=" + std::to_wstring(job->seconds);
     DWORD status = 0;
     std::string json = HttpGet(get, status);
+    // sem par exato (nome do album ou duracao diferentes): procura so por nome e artista
     if (status == 404) json = HttpGet(L"/api/search?" + base, status);
+    // videos (youtube etc.): o titulo costuma ser "artista - musica (clipe oficial)" e o
+    // "artista" e o canal; tenta uma busca livre pelo titulo sem os parenteses
     if (status == 200 && json.find("\"syncedLyrics\"") == std::string::npos && json.find("\"plainLyrics\"") == std::string::npos) {
         std::wstring q;
         int depth = 0;
@@ -180,7 +190,8 @@ static DWORD WINAPI LyricsThread(LPVOID p) {
     return 0;
 }
 
-static std::shared_ptr<Lyrics> CurrentLyrics() {
+// ---------- faixa atual e busca ----------
+static std::shared_ptr<Lyrics> CurrentLyrics() { // thread da interface
     EnterCriticalSection(&g_spotLock);
     std::wstring title = g_title, artist = g_artist, album = g_album;
     int seconds = (int)(g_len / 10000000);
@@ -191,11 +202,11 @@ static std::shared_ptr<Lyrics> CurrentLyrics() {
     auto& slot = g_lyrCache[key];
     if (slot) {
         EnterCriticalSection(&g_lyrLock);
-        bool retry = slot->state == LYR_ERROR;
+        bool retry = slot->state == LYR_ERROR; // sem internet antes: tenta de novo ao reabrir
         LeaveCriticalSection(&g_lyrLock);
         if (!retry) return slot;
     }
-    if (g_lyrBusy) {
+    if (g_lyrBusy) { // outra faixa ainda esta sendo buscada; esta vem quando ela terminar
         if (!slot) slot = std::make_shared<Lyrics>();
         return slot;
     }
@@ -210,7 +221,8 @@ static std::shared_ptr<Lyrics> CurrentLyrics() {
     return s;
 }
 
-static int LyricsNow() {
+// ---------- popup ----------
+static int LyricsNow() { // posicao atual em ms, contando o tempo desde a ultima leitura
     EnterCriticalSection(&g_spotLock);
     long long pos = g_pos / 10000, len = g_len / 10000;
     if (g_playing) pos += (long long)(GetTickCount64() - g_posTick);
@@ -220,7 +232,7 @@ static int LyricsNow() {
 static void PaintLyrics(HWND h) {
     static HFONT bold;
     static int boldDpi;
-    if (!bold || boldDpi != g_dpi) {
+    if (!bold || boldDpi != g_dpi) { // o popup pode abrir em monitores com escalas diferentes
         if (bold) DeleteObject(bold);
         bold = CreateFontW(-S(15), 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
         boldDpi = g_dpi;
@@ -258,6 +270,7 @@ static void PaintLyrics(HWND h) {
         int n = (int)lines.size(), cur = -1, now = LyricsNow();
         if (state == LYR_SYNCED) {
             while (cur + 1 < n && lines[cur + 1].first <= now) cur++;
+            // proxima troca de linha: acorda so nessa hora (sem timer fixo)
             if (playing && cur + 1 < n) SetTimer(h, 1, std::max(40, lines[cur + 1].first - now + 15), nullptr);
         }
         UINT fmt = DT_CENTER | DT_WORDBREAK | DT_NOPREFIX;
@@ -268,7 +281,8 @@ static void PaintLyrics(HWND h) {
             DrawTextW(dc, lines[i].second.c_str(), -1, &m, fmt | DT_CALCRECT);
             return (int)m.bottom;
         };
-        if (state == LYR_PLAIN) {
+        // linha atual no meio (um pouco acima); letra sem tempo rola com a roda do mouse
+        if (state == LYR_PLAIN) { // altura total medida uma vez por letra: a rolagem para no fim
             static std::wstring measured;
             static int total;
             if (measured != g_lyrKey) {
@@ -276,7 +290,7 @@ static void PaintLyrics(HWND h) {
                 for (int i = 0; i < n; i++) total += height(i) + gap;
             }
             g_lyrMax = std::max(0, total - gap - (int)(body.bottom - body.top));
-        } else g_lyrMax = 0;
+        } else g_lyrMax = 0; // a letra sincronizada acompanha a musica sozinha
         g_lyrScroll = std::min(g_lyrScroll, g_lyrMax);
         int first = 0, y = body.top - g_lyrScroll;
         if (cur >= 0) {
@@ -318,7 +332,7 @@ static LRESULT CALLBACK LyricsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(h, m, w, l);
 }
-static void ToggleLyrics(int center) {
+static void ToggleLyrics(int center) { // clique no nome da musica
     static bool init = false;
     if (!init) {
         init = true;
@@ -336,7 +350,7 @@ static void ToggleLyrics(int center) {
     Popup(g_lyrWnd, center, S(380), S(330));
     SetForegroundWindow(g_lyrWnd);
 }
-static void LyricsPolled() {
+static void LyricsPolled() { // a cada leitura do spotify (so faz algo com o popup aberto)
     if (!g_lyrWnd) return;
     if (!g_hasSession) { DestroyWindow(g_lyrWnd); return; }
     InvalidateRect(g_lyrWnd, nullptr, FALSE);

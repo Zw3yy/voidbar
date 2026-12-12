@@ -1,3 +1,4 @@
+// janela unica de configuracoes, desenhada com o tema da barra. incluido por voidbar.cpp.
 static const wchar_t* RUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static int g_tab;
 struct Item { RECT r; const wchar_t* text; int act; bool on, toggle; };
@@ -11,6 +12,7 @@ static void SetAutoStart(bool on) {
     RegSetKeyValueW(HKEY_CURRENT_USER, RUN, L"VoidBar", REG_SZ, exe, (lstrlenW(exe) + 1) * sizeof(wchar_t));
 }
 
+// a mesma lista serve para desenhar e para saber onde foi o clique
 static std::vector<Item> Items() {
     std::vector<Item> v;
     int y = 54;
@@ -40,6 +42,8 @@ static std::vector<Item> Items() {
         for (int i = 0; i < WIDGETS; i++) sw(T(g_widgets[i].name), 100 + i, g_widgets[i].on);
     } else if (g_tab == 2) {
         sw(T(S_AUTOSTART), 14, AutoStart());
+        sw(T(S_PER_MONITOR), 15, g_perMonitor);
+        // idioma: uma linha para o rotulo e outra para as opcoes (os nomes nao cabem ao lado)
         add(16, 368, T(S_LANGUAGE), 0, false, false); y += 34;
         for (int i = 0, n = LANG_COUNT + 1, w = 368 / n; i < n; i++)
             add(16 + i * w, w - 4, i ? g_langNames[i - 1] : T(S_LANG_AUTO), 70 + i, g_langChoice == i, false);
@@ -58,6 +62,11 @@ static void Apply(HWND h, int a) {
     else if (a == 12) { g_glass = !g_glass; SyncGlassTimer(); }
     else if (a == 13) { g_deskOnly = !g_deskOnly; SyncGlassTimer(); }
     else if (a == 14) SetAutoStart(!AutoStart());
+    else if (a == 15) { // janelas por monitor: refaz a lista para recalcular o monitor de cada janela
+        g_perMonitor = !g_perMonitor;
+        Save(L"JanelasPorMonitor", g_perMonitor);
+        if (g_on) { HidePreview(); Refresh(); }
+    }
     else if (a == 20 || a == 21) g_bottom = a == 21;
     else if (a >= 30 && a <= 32) { g_size = a == 30 ? 85 : a == 31 ? 100 : 135; MakeFonts(); }
     else if (a >= 40 && a <= 42) g_blur = a - 40;
@@ -69,7 +78,7 @@ static void Apply(HWND h, int a) {
         cc.lpCustColors = custom; cc.Flags = CC_RGBINIT | CC_FULLOPEN;
         if (ChooseColorW(&cc)) g_color = cc.rgbResult;
     } else if (a == 61) g_color = DEFAULT_COLOR;
-    else if (a >= 70 && a <= 70 + LANG_COUNT) {
+    else if (a >= 70 && a <= 70 + LANG_COUNT) { // idioma: textos novos em tudo que esta aberto
         SetLanguage(a - 70);
         Save(L"Idioma", g_langChoice);
         SetWindowTextW(h, T(S_SETTINGS_TITLE));
@@ -84,7 +93,8 @@ static void Apply(HWND h, int a) {
     Save(L"Rotulos", g_labels); Save(L"Cor", g_color); Save(L"Rodape", g_bottom);
     Save(L"Animacoes", g_anim); Save(L"Tamanho", g_size);
     Save(L"Vidro", g_glass); Save(L"VidroDesktop", g_deskOnly); Save(L"Desfoque", g_blur); Save(L"Opacidade", g_opacity);
-    if (g_on && (a == 20 || a == 21 || (a >= 30 && a <= 32))) for (HWND b : g_bars) Position(b);
+    if (g_on && (a == 20 || a == 21)) Reanchor();
+    if (g_on && a >= 30 && a <= 32) for (HWND b : g_bars) Position(b);
     Animate();
 }
 
@@ -95,7 +105,7 @@ static void TitleTheme(HWND h) {
 
 static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) g_settings = nullptr;
-    if (m == WM_COMMAND && LOWORD(w) == IDCANCEL) { DestroyWindow(h); return 0; }
+    if (m == WM_COMMAND && LOWORD(w) == IDCANCEL) { DestroyWindow(h); return 0; } // esc
     if (m == WM_ERASEBKGND) return 1;
     if (m == WM_LBUTTONUP) {
         POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};

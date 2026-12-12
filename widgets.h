@@ -1,3 +1,4 @@
+// widgets da barra. incluido por voidbar.cpp.
 static void Popup(HWND h, int center, int w, int height);
 static DWORD Load(const wchar_t* name, DWORD def);
 static void Save(const wchar_t* name, DWORD v);
@@ -23,6 +24,7 @@ static std::map<DWORD, ULONGLONG> g_prevTimes;
 static ULONGLONG g_prevTick, g_prevIdle, g_prevTotal;
 static bool g_measured;
 
+// ---------- medicao ----------
 static ULONGLONG U64(FILETIME f) { return ((ULONGLONG)f.dwHighDateTime << 32) | f.dwLowDateTime; }
 #include "extras.h"
 
@@ -34,8 +36,8 @@ template <class F> static void ForEachProcess(F fn) {
     CloseHandle(snap);
 }
 
-static void ScanTop() {
-    std::map<std::wstring, Usage> apps;
+static void ScanTop() { // so roda com o popup aberto
+    std::map<std::wstring, Usage> apps; // soma processos do mesmo programa
     std::map<DWORD, ULONGLONG> times;
     SYSTEM_INFO si; GetSystemInfo(&si);
     ULONGLONG now = GetTickCount64(), wall = (now - g_prevTick) * 10000 * si.dwNumberOfProcessors;
@@ -76,12 +78,13 @@ static void Sample() {
     MEMORYSTATUSEX mem = {}; mem.dwLength = sizeof mem;
     GlobalMemoryStatusEx(&mem);
     g_widgets[W_RAM].value = (int)mem.dwMemoryLoad;
-    for (int i : {W_CPU, W_RAM}) {
+    for (int i : {W_CPU, W_RAM}) { // historico so para os graficos dos popups
         auto& h = g_widgets[i].hist;
         h.push_back(g_widgets[i].value);
         if (h.size() > 60) h.erase(h.begin());
     }
     ExtraTick();
+    // redesenha a barra so se algo que aparece nela mudou (antes era sempre, a cada segundo)
     static std::vector<long long> last;
     std::vector<long long> now = {g_ring, g_alOn};
     if (Shown(W_CPU)) now.push_back(g_widgets[W_CPU].value);
@@ -103,11 +106,13 @@ static void ResetWidgets() {
 static void StopWidgets() { ResetWidgets(); StopPoller(); }
 static void StartWidgets() {
     ResetWidgets();
-    SyncPoller();
+    SyncPoller(); // nao reinicia a thread se ela ja estiver rodando
+    // volume e spotify vem do poller; o timer de 1 s so serve aos widgets abaixo
     for (int i : {W_CPU, W_RAM, W_SW, W_TIMER, W_ALARM})
         if (g_widgets[i].on) { Sample(); SetTimer(g_bar, T_SAMPLE, 1000, nullptr); return; }
 }
 
+// ---------- na barra ----------
 static int g_wOrder[WIDGETS] = {0, 1, 2, 3, 4, 5, 6}, g_lastW;
 static bool Shown(int i) { return g_widgets[i].on && (i != W_SPOT || g_hasSession); }
 static int WidthOf(int i) { return B(i == W_SPOT ? 240 : i == W_SW || i == W_TIMER ? 76 : 66); }
@@ -128,9 +133,9 @@ static int WidgetHit(int x, int right) {
     }
     return 0;
 }
-
+// botoes anterior / tocar / proxima do spotify: k = 0, 1, 2 (mesmas areas do clique)
 static int g_spotHover = -1;
-static HWND g_spotBar;
+static HWND g_spotBar; // barra (monitor) em que esta o cursor sobre um desses botoes
 static RECT SpotButton(int k, RECT item, int H) {
     int left = item.right - B(78) + k * B(26);
     return {left + B(1), B(5), left + B(25), H - B(5)};
@@ -143,7 +148,7 @@ static void DrawWidgets(HDC dc, int right, int H) {
         Round(dc, r, g_ring == i ? RGB(190, 60, 60) : Shade(HIT_WIDGET + i, i == W_SPOT ? Tint(14) : g_color), B(6));
         std::wstring text = std::wstring(w.label) + L" " + std::to_wstring(w.value) + L"%";
         const wchar_t* glyph = nullptr;
-        int percent = i <= W_VOL ? w.value : -1;
+        int percent = i <= W_VOL ? w.value : -1; // -1: sem barra de progresso
         if (i == W_VOL) {
             glyph = g_muted ? L"\uE74F" : L"\uE767";
             text = std::to_wstring(w.value) + L"%";
@@ -161,7 +166,7 @@ static void DrawWidgets(HDC dc, int right, int H) {
             LeaveCriticalSection(&g_spotLock);
             percent = len > 0 ? (int)(100 * pos / len) : 0;
             label = {r.left + B(8), 0, r.right - B(82), H - B(4)};
-            if (g_spotHover >= 0 && g_painting == g_spotBar)
+            if (g_spotHover >= 0 && g_painting == g_spotBar) // mais escuro enquanto pressionado
                 Round(dc, SpotButton(g_spotHover, r, H), Tint(g_down == HIT_WIDGET + W_SPOT ? 30 : 48), B(5));
             HGDIOBJ old = SelectObject(dc, g_iconFont);
             const wchar_t* icons[] = {L"\uE892", playing ? L"\uE769" : L"\uE768", L"\uE893"};
@@ -191,7 +196,8 @@ static int SpotButtonAt(int x, int right) {
     int k = x - (item.right - B(78));
     return k >= 0 && x < item.right ? std::min(2, k / B(26)) : -1;
 }
-
+// atualiza o realce do botao sob o cursor; redesenha so os dois botoes envolvidos.
+// x < 0: o cursor saiu da barra.
 static void SpotHover(HWND bar, int x) {
     RECT c; GetClientRect(bar, &c);
     int k = SpotButtonAt(x, c.right);
@@ -206,7 +212,7 @@ static void SpotHover(HWND bar, int x) {
     g_spotHover = k; g_spotBar = bar;
     repaint(bar, k);
 }
-static void DragWidget(int from, int to) {
+static void DragWidget(int from, int to) { // indices dos widgets
     if (to == from) { g_lastW = -1; return; }
     if (to == g_lastW) return;
     int* end = g_wOrder + WIDGETS;
@@ -233,6 +239,9 @@ static void WidgetClick(HWND bar, int index, int x) {
     else ToggleFlyout(bar, index);
 }
 
+// ---------- popup ----------
+// (o botao "liberar memoria" saiu: emptyworkingset em todos os processos so empurrava a
+// memoria deles para o arquivo de paginacao e deixava o sistema mais lento logo em seguida.)
 static void PaintFlyout(HWND h) {
     PAINTSTRUCT ps;
     HDC screen = BeginPaint(h, &ps);

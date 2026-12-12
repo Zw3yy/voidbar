@@ -1,3 +1,4 @@
+// volume, cronometro, timer, alarme e midia (spotify, youtube etc.). incluido por widgets.h.
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 
@@ -6,7 +7,11 @@ static int g_alMin = 420, g_alFired = -1, g_ring = -1, g_panelId;
 static bool g_alOn, g_muted;
 static HWND g_panel;
 
-static volatile LONG g_volState = -1, g_volDelta, g_volToggle; // estado: nível 0..100 | mudo << 8
+// ---------- volume ----------
+// todo acesso ao audio fica na thread do poller (abaixo). a barra so pede a mudanca e le o
+// resultado em g_volstate; antes o rolar do mouse fazia a chamada entre processos aqui, e as
+// duas threads escreviam no mesmo valor sem trava.
+static volatile LONG g_volState = -1, g_volDelta, g_volToggle; // estado: nivel 0..100 | mudo << 8
 static HANDLE g_pollWake;
 static void Volume(int delta, bool toggle = false) { // delta em %
     Widget& w = g_widgets[W_VOL];
@@ -16,19 +21,19 @@ static void Volume(int delta, bool toggle = false) { // delta em %
     if (toggle) InterlockedExchange(&g_volToggle, 1);
     if (g_pollWake) SetEvent(g_pollWake);
 }
-static void SyncVolume() {
+static void SyncVolume() { // thread da interface
     LONG s = g_volState;
     if (s < 0) return;
     g_widgets[W_VOL].value = s & 255;
     g_muted = (s & 256) != 0;
 }
 
-
+// ---------- midia: spotify, youtube no navegador e outros (controles de midia do windows 10/11, via com puro) ----------
 template <class... A> static HRESULT V(void* o, int i, A... a) {
     return ((HRESULT (STDMETHODCALLTYPE*)(void*, A...))(*(void***)o)[i])(o, a...);
 }
 static void Free(void* o) { if (o) ((IUnknown*)o)->Release(); }
-static void* Await(void* op) {
+static void* Await(void* op) { // espera no maximo ~200 ms
     static const GUID info = {0x36, 0, 0, {0xC0, 0, 0, 0, 0, 0, 0, 0x46}};
     void *i = nullptr, *out = nullptr;
     if (!op || FAILED(((IUnknown*)op)->QueryInterface(info, &i))) { Free(op); return nullptr; }
@@ -52,22 +57,26 @@ static std::wstring Str(void* obj, int index) {
     }
     return s;
 }
-static thread_local void *g_media, *g_session;
-static CRITICAL_SECTION g_spotLock;
-static std::wstring g_song, g_title, g_artist, g_album;
+// a leitura de volume e do spotify roda numa thread propria (poller, abaixo): sao chamadas
+// entre processos que, se o servico de audio ou de midia demorar, deixavam a barra parada.
+static thread_local void *g_media, *g_session; // so a thread do poller mexe nestes
+static CRITICAL_SECTION g_spotLock;            // protege os campos abaixo
+static std::wstring g_song, g_title, g_artist, g_album; // titulo, artista e album: busca da letra
 static long long g_pos, g_len;
-static ULONGLONG g_posTick;
+static ULONGLONG g_posTick; // quando g_pos foi lido
 static bool g_playing;
 static volatile bool g_hasSession;
 static volatile LONG g_spotCmd;
 
-static ULONGLONG g_mediaScan;
-static int SessionStatus(void* s) {
+static ULONGLONG g_mediaScan; // ultima vez que a lista de sessoes foi percorrida
+static int SessionStatus(void* s) { // 4 = tocando, 5 = pausado
     void* play = nullptr; int status = 0;
     if (SUCCEEDED(V(s, 9, &play)) && play) { V(play, 7, &status); Free(play); }
     return status;
 }
-
+// qual player mostrar: um que esta tocando (spotify primeiro), senao o atual do windows,
+// senao o spotify pausado. a lista e refeita a cada 5 s tocando e a cada 2 s parado; entre
+// uma e outra so a sessao escolhida e lida.
 static void PickSession() {
     void *list = nullptr, *cur = nullptr; unsigned count = 0;
     g_mediaScan = GetTickCount64();
@@ -116,7 +125,7 @@ static void SpotifyPoll() {
     long long start = 0, end = 0, pos = 0, updated = 0;
     if (SUCCEEDED(V(g_session, 8, &line)) && line) { V(line, 6, &start); V(line, 7, &end); V(line, 10, &pos); V(line, 11, &updated); }
     FILETIME now; GetSystemTimeAsFileTime(&now);
-    if (playing && updated > 0) pos += (long long)U64(now) - updated;
+    if (playing && updated > 0) pos += (long long)U64(now) - updated; // o spotify atualiza a posicao raramente
     long long len = end - start;
     EnterCriticalSection(&g_spotLock);
     if (haveSong) { g_song = song; g_title = title; g_artist = artist; g_album = album; }
@@ -128,11 +137,12 @@ static void SpotifyPoll() {
     g_hasSession = true;
     Free(play); Free(line);
 }
-static void SpotifyInvoke(int method) {
+static void SpotifyInvoke(int method) { // 17 anterior, 20 tocar/pausar, 16 proxima (thread do poller)
     void* op = nullptr;
     if (g_session && SUCCEEDED(V(g_session, method, &op))) Free(op);
 }
 
+// ---------- poller: volume e spotify, fora da thread da interface ----------
 enum { WM_POLLED = WM_APP + 4 };
 static HANDLE g_pollThread, g_pollStop;
 struct PollCtx { HANDLE stop, wake; };
@@ -141,7 +151,7 @@ static void PublishVolume(float v, BOOL muted) {
     LONG s = (LONG)(v * 100 + .5f) | (muted ? 256 : 0);
     if (InterlockedExchange(&g_volState, s) != s) PostMessageW(g_bar, WM_POLLED, 0, 0);
 }
-
+// o windows avisa quando o volume muda: nao e preciso perguntar a cada segundo
 class VolumeEvents final : public IAudioEndpointVolumeCallback {
     LONG refs = 1;
 public:
@@ -168,8 +178,8 @@ static void VolumeDrop(VolumeLink& v) {
 }
 static void VolumeRead(VolumeLink& v) {
     ULONGLONG now = GetTickCount64();
-    if (v.vol && now - v.got > 15000) VolumeDrop(v);
-    if (v.vol) return;
+    if (v.vol && now - v.got > 15000) VolumeDrop(v); // o dispositivo padrao pode mudar
+    if (v.vol) return; // mudancas chegam pelo aviso
     IMMDeviceEnumerator* en = nullptr; IMMDevice* dev = nullptr;
     if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en)) &&
         SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eMultimedia, &dev)))
@@ -182,16 +192,16 @@ static void VolumeRead(VolumeLink& v) {
     if (FAILED(v.vol->RegisterControlChangeNotify(v.events))) { v.events->Release(); v.events = nullptr; }
     float level = 0; BOOL m = FALSE;
     if (SUCCEEDED(v.vol->GetMasterVolumeLevelScalar(&level)) && SUCCEEDED(v.vol->GetMute(&m))) PublishVolume(level, m);
-    else VolumeDrop(v);
+    else VolumeDrop(v); // dispositivo sumiu: procura outro na proxima volta
 }
-static void VolumeApply(VolumeLink& v) {
+static void VolumeApply(VolumeLink& v) { // pedidos da barra (roda do mouse, botoes do painel)
     LONG delta = InterlockedExchange(&g_volDelta, 0), toggle = InterlockedExchange(&g_volToggle, 0);
     if (!v.vol || (!delta && !toggle)) return;
     float level = 0; BOOL m = FALSE;
     v.vol->GetMasterVolumeLevelScalar(&level); v.vol->GetMute(&m);
     if (delta) { level = std::max(0.f, std::min(1.f, level + delta / 100.f)); v.vol->SetMasterVolumeLevelScalar(level, nullptr); m = FALSE; v.vol->SetMute(m, nullptr); }
     if (toggle) { m = !m; v.vol->SetMute(m, nullptr); }
-    PublishVolume(level, m);
+    PublishVolume(level, m); // o aviso tambem chega, mas isto garante a barra certa sem ele
 }
 
 static DWORD WINAPI PollThread(LPVOID p) {
@@ -203,19 +213,22 @@ static DWORD WINAPI PollThread(LPVOID p) {
     for (;;) {
         if (g_widgets[W_VOL].on) { VolumeRead(vol); VolumeApply(vol); } else VolumeDrop(vol);
         if (g_widgets[W_SPOT].on) SpotifyPoll(); else g_hasSession = false;
+        // avisa a barra so se algo do spotify mudou (o volume avisa sozinho)
         EnterCriticalSection(&g_spotLock);
         bool changed = pHas != g_hasSession || pPlaying != g_playing || pPos != g_pos / 1000 || pSong != g_song;
         pHas = g_hasSession; pPlaying = g_playing; pPos = g_pos / 1000; pSong = g_song;
         LeaveCriticalSection(&g_spotLock);
         if (changed) PostMessageW(g_bar, WM_POLLED, 0, 0);
+        // player tocando ou aberto: a cada 1 s (barra de progresso). fechado: so a cada 5 s
+        // procura se ele abriu. so volume: acorda apenas para conferir o dispositivo padrao.
         DWORD wait = !g_widgets[W_SPOT].on ? 15000 : g_hasSession ? 1000 : 5000;
         HANDLE h[2] = {ctx.stop, ctx.wake};
         DWORD r = WaitForMultipleObjects(2, h, FALSE, wait);
         if (r == WAIT_OBJECT_0) break;
-        if (r == WAIT_OBJECT_0 + 1)
+        if (r == WAIT_OBJECT_0 + 1) // botao do spotify clicado ou pedido de volume
             if (LONG c = InterlockedExchange(&g_spotCmd, 0)) {
                 SpotifyInvoke((int)c);
-                if (WaitForSingleObject(ctx.stop, 150) == WAIT_OBJECT_0) break;
+                if (WaitForSingleObject(ctx.stop, 150) == WAIT_OBJECT_0) break; // deixa o comando surtir efeito
             }
     }
     VolumeDrop(vol);
@@ -229,25 +242,28 @@ static void StopPoller() {
     if (!g_pollThread) return;
     SetEvent(g_pollStop);
     if (WaitForSingleObject(g_pollThread, 2000) == WAIT_OBJECT_0) { CloseHandle(g_pollStop); CloseHandle(g_pollWake); }
+    // se a thread estiver presa numa chamada do sistema, ela termina sozinha depois; os
+    // handles dela ficam abertos de proposito para ela nao esperar em handle invalido
     CloseHandle(g_pollThread);
     g_pollThread = g_pollStop = g_pollWake = nullptr;
     g_hasSession = false;
 }
-static void SyncPoller() {
+static void SyncPoller() { // roda enquanto o volume ou o spotify estiverem ligados
     bool need = g_widgets[W_VOL].on || g_widgets[W_SPOT].on;
     if (!need) { StopPoller(); return; }
-    if (g_pollThread) { SetEvent(g_pollWake); return; }
+    if (g_pollThread) { SetEvent(g_pollWake); return; } // ja roda: so reavalia quais widgets estao ligados
     g_pollStop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     g_pollWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     PollCtx* ctx = new PollCtx{g_pollStop, g_pollWake};
     g_pollThread = CreateThread(nullptr, 0, PollThread, ctx, 0, nullptr);
     if (!g_pollThread) { delete ctx; CloseHandle(g_pollStop); CloseHandle(g_pollWake); g_pollStop = g_pollWake = nullptr; }
 }
-static void SpotifyCommand(int method) {
+static void SpotifyCommand(int method) { // pede a thread do poller; nunca bloqueia a barra
     InterlockedExchange(&g_spotCmd, method);
     if (g_pollWake) SetEvent(g_pollWake);
 }
 
+// ---------- tempo ----------
 static ULONGLONG Stopwatch() { return g_swSum + (g_swStart ? GetTickCount64() - g_swStart : 0); }
 static ULONGLONG TimerLeft() {
     ULONGLONG now = GetTickCount64();
@@ -260,7 +276,7 @@ static std::wstring Clock(ULONGLONG ms) {
     else wsprintfW(s, L"%02d:%02d", t / 60, t % 60);
     return s;
 }
-static std::wstring AlarmText() { return Clock((ULONGLONG)g_alMin * 1000); }
+static std::wstring AlarmText() { return Clock((ULONGLONG)g_alMin * 1000); } // hh:mm
 static void ExtraTick() {
     if (g_tmEnd && !TimerLeft()) { g_tmEnd = 0; g_tmLeft = 300000; g_ring = W_TIMER; }
     SYSTEMTIME st; GetLocalTime(&st);
@@ -271,6 +287,7 @@ static void ExtraTick() {
     if (g_ring >= 0) MessageBeep(MB_ICONEXCLAMATION);
 }
 
+// ---------- painel com botoes ----------
 static std::vector<const wchar_t*> Buttons() {
     if (g_panelId == W_VOL) return {L"-10", g_muted ? T(S_UNMUTE) : T(S_MUTE), L"+10"};
     if (g_panelId == W_SW) return {g_swStart ? T(S_PAUSE) : T(S_START), T(S_RESET)};
@@ -313,7 +330,7 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC screen = BeginPaint(h, &ps);
-        HDC dc = CreateCompatibleDC(screen);
+        HDC dc = CreateCompatibleDC(screen); // desenha fora da tela para nao piscar
         HBITMAP bmp = CreateCompatibleBitmap(screen, c.right, c.bottom);
         HGDIOBJ oldBmp = SelectObject(dc, bmp), old = SelectObject(dc, g_font);
         SetBkMode(dc, TRANSPARENT);
@@ -344,6 +361,7 @@ static void TogglePanel(int id, int center) {
     g_panel = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"VoidBarAcao", L"", WS_POPUP | WS_BORDER,
                               0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     Popup(g_panel, center, S(300), S(90));
+    // so o cronometro (decimos) e o timer mudam sozinhos; volume e alarme redesenham quando mudam
     if (id == W_SW || id == W_TIMER) SetTimer(g_panel, 1, id == W_SW ? 100 : 500, nullptr);
     SetForegroundWindow(g_panel);
 }
