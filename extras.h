@@ -1,8 +1,10 @@
-// volume, cronometro, timer, alarme e midia (spotify, youtube etc.). incluido por widgets.h.
+// volume, cronometro, timer, alarme, bateria, rede e midia (spotify, youtube etc.). incluido por widgets.h.
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
+#include <iphlpapi.h>
+#include <netioapi.h>
 
-static ULONGLONG g_swStart, g_swSum, g_tmEnd, g_tmLeft = 300000; // ms
+static ULONGLONG g_swStart, g_swSum, g_tmEnd, g_tmLeft = 300000, g_tmSet = 300000; // ms; g_tmset: duracao escolhida, para onde o timer volta
 static int g_alMin = 420, g_alFired = -1, g_ring = -1, g_panelId;
 static bool g_alOn, g_muted;
 static HWND g_panel;
@@ -278,7 +280,7 @@ static std::wstring Clock(ULONGLONG ms) {
 }
 static std::wstring AlarmText() { return Clock((ULONGLONG)g_alMin * 1000); } // hh:mm
 static void ExtraTick() {
-    if (g_tmEnd && !TimerLeft()) { g_tmEnd = 0; g_tmLeft = 300000; g_ring = W_TIMER; }
+    if (g_tmEnd && !TimerLeft()) { g_tmEnd = 0; g_tmLeft = g_tmSet; g_ring = W_TIMER; }
     SYSTEMTIME st; GetLocalTime(&st);
     int minute = st.wHour * 60 + st.wMinute;
     if (minute != g_alMin) g_alFired = -1;
@@ -287,26 +289,115 @@ static void ExtraTick() {
     if (g_ring >= 0) MessageBeep(MB_ICONEXCLAMATION);
 }
 
+// ---------- bateria ----------
+// nada de timer: o windows avisa (wm_powerbroadcast) quando a carga ou a tomada mudam
+static bool g_hasBattery, g_batteryAc, g_batteryCharging;
+static DWORD g_batteryLeft = (DWORD)-1; // segundos restantes; -1 = desconhecido
+static bool ReadBattery() { // true se algo mudou
+    SYSTEM_POWER_STATUS s = {};
+    if (!GetSystemPowerStatus(&s)) return false;
+    bool has = s.BatteryFlag != 255 && !(s.BatteryFlag & 128) && s.BatteryLifePercent <= 100;
+    bool ac = s.ACLineStatus == 1, charging = has && (s.BatteryFlag & 8);
+    int value = has ? s.BatteryLifePercent : 0;
+    DWORD left = ac ? (DWORD)-1 : s.BatteryLifeTime;
+    int& shown = g_widgets[W_BAT].value;
+    bool changed = has != g_hasBattery || ac != g_batteryAc || charging != g_batteryCharging || value != shown || left != g_batteryLeft;
+    g_hasBattery = has; g_batteryAc = ac; g_batteryCharging = charging; shown = value; g_batteryLeft = left;
+    return changed;
+}
+static void InitBattery() {
+    static const GUID percent = {0xa7ad8041, 0xb45a, 0x4cae, {0x87, 0xa3, 0xee, 0xcb, 0xb4, 0x68, 0xa9, 0xe1}};
+    static const GUID source = {0x5d3e9a59, 0xe9d5, 0x4b00, {0xa6, 0xbd, 0xff, 0x34, 0xff, 0x51, 0x65, 0x48}};
+    RegisterPowerSettingNotification(g_bar, &percent, DEVICE_NOTIFY_WINDOW_HANDLE);
+    RegisterPowerSettingNotification(g_bar, &source, DEVICE_NOTIFY_WINDOW_HANDLE);
+    ReadBattery();
+}
+static wchar_t BatteryGlyph() { // segoe mdl2: um icone a cada 10%, com e sem o raio
+    int n = std::min(10, g_widgets[W_BAT].value / 10);
+    if (g_batteryAc) return n == 10 ? L'\uEA93' : n == 9 ? L'\uE83E' : (wchar_t)(0xE85A + n);
+    return n == 10 ? L'\uE83F' : (wchar_t)(0xE850 + n);
+}
+static std::wstring BatteryText() {
+    std::wstring s = std::to_wstring(g_widgets[W_BAT].value) + L"%, ";
+    if (g_batteryCharging) return s + T(S_BAT_CHARGING);
+    if (g_batteryAc) return s + T(S_BAT_PLUGGED);
+    if (g_batteryLeft == (DWORD)-1) return s + T(S_BAT_USING);
+    int m = (int)(g_batteryLeft / 60);
+    if (m >= 60) s += std::to_wstring(m / 60) + L" h ";
+    return s + std::to_wstring(m % 60) + L" min" + T(S_BAT_LEFT);
+}
+
+// ---------- rede ----------
+// contadores da conexao que leva a internet (a rota padrao), para nao somar adaptadores virtuais.
+// so consulta a tabela local do windows: nada e enviado. a iphlpapi so e carregada se o widget for usado.
+static ULONGLONG g_netTick, g_netIn, g_netOut; // ultima leitura
+static NET_IFINDEX g_netIndex;
+static std::wstring g_netDown, g_netUp, g_netName; // vazios: sem rede
+static std::wstring Speed(const wchar_t* arrow, ULONGLONG bytes, ULONGLONG ms) {
+    ULONGLONG kb = bytes * 1000 / ms / 1024;
+    wchar_t s[40], dot[4] = L".";
+    GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SDECIMAL, dot, 4);
+    const wchar_t* unit = L"MB/s";
+    if (kb < 1000) { wsprintfW(s, L"%s %d KB/s", arrow, (int)kb); return s; }
+    if (kb >= 1000 * 1024) { kb /= 1024; unit = L"GB/s"; }
+    int tenths = (int)(kb * 10 / 1024);
+    if (tenths < 100) wsprintfW(s, L"%s %d%s%d %s", arrow, tenths / 10, dot, tenths % 10, unit);
+    else wsprintfW(s, L"%s %d %s", arrow, tenths / 10, unit);
+    return s;
+}
+static void ReadNet() { // uma vez por segundo (~0,1 ms)
+    static HMODULE m = LoadLibraryW(L"iphlpapi.dll");
+    static auto best = (decltype(&GetBestInterfaceEx))(void*)GetProcAddress(m, "GetBestInterfaceEx");
+    static auto entry = (decltype(&GetIfEntry2))(void*)GetProcAddress(m, "GetIfEntry2");
+    sockaddr_in v4 = {}; // 8.8.8.8 e 2001:4860:4860::8888: servem so para perguntar qual e a rota
+    v4.sin_family = AF_INET; v4.sin_addr.s_addr = 0x08080808;
+    sockaddr_in6 v6 = {};
+    const BYTE addr[16] = {0x20, 0x01, 0x48, 0x60, 0x48, 0x60, 0, 0, 0, 0, 0, 0, 0, 0, 0x88, 0x88};
+    v6.sin6_family = AF_INET6; memcpy(&v6.sin6_addr, addr, 16);
+    DWORD index = 0;
+    MIB_IF_ROW2 row = {};
+    bool ok = best && entry && (!best((sockaddr*)&v4, &index) || !best((sockaddr*)&v6, &index));
+    row.InterfaceIndex = index;
+    if (!ok || entry(&row) || row.Type == IF_TYPE_SOFTWARE_LOOPBACK || row.OperStatus != IfOperStatusUp) {
+        g_netTick = 0; g_netDown.clear(); g_netUp.clear(); g_netName.clear();
+        return;
+    }
+    ULONGLONG now = GetTickCount64(), ms = now - g_netTick;
+    bool valid = g_netTick && ms && index == g_netIndex && row.InOctets >= g_netIn && row.OutOctets >= g_netOut;
+    if (g_netTick && !ms) return;
+    g_netDown = Speed(L"\u2193", valid ? row.InOctets - g_netIn : 0, valid ? ms : 1);
+    g_netUp = Speed(L"\u2191", valid ? row.OutOctets - g_netOut : 0, valid ? ms : 1);
+    g_netName = row.Alias;
+    g_netTick = now; g_netIndex = index; g_netIn = row.InOctets; g_netOut = row.OutOctets;
+}
+
 // ---------- painel com botoes ----------
 static std::vector<const wchar_t*> Buttons() {
     if (g_panelId == W_VOL) return {L"-10", g_muted ? T(S_UNMUTE) : T(S_MUTE), L"+10"};
     if (g_panelId == W_SW) return {g_swStart ? T(S_PAUSE) : T(S_START), T(S_RESET)};
     if (g_panelId == W_TIMER) return {L"-1m", L"+1m", L"+5m", g_tmEnd ? T(S_PAUSE) : T(S_START), T(S_RESET)};
+    if (g_panelId == W_BAT) return {T(S_POWER_SET)};
+    if (g_panelId == W_NET) return {T(S_NET_SET)};
     return {L"-1h", L"+1h", L"-5m", L"+5m", g_alOn ? T(S_TURN_OFF) : T(S_TURN_ON)};
 }
 static void Press(int b) {
     ULONGLONG now = GetTickCount64();
-    if (g_panelId == W_VOL) Volume(b == 0 ? -10 : b == 2 ? 10 : 0, b == 1);
+    if (g_panelId == W_BAT) Launch(L"ms-settings:powersleep");
+    else if (g_panelId == W_NET) Launch(L"ms-settings:network");
+    else if (g_panelId == W_VOL) Volume(b == 0 ? -10 : b == 2 ? 10 : 0, b == 1);
     else if (g_panelId == W_SW) {
         if (b == 1) g_swStart = g_swSum = 0;
         else if (g_swStart) { g_swSum = Stopwatch(); g_swStart = 0; }
         else g_swStart = now;
     } else if (g_panelId == W_TIMER) {
         long long left = (long long)TimerLeft();
-        bool run = g_tmEnd != 0;
-        if (b < 3) left = std::max(60000LL, left + (b == 0 ? -60000 : b == 1 ? 60000 : 300000));
+        bool run = g_tmEnd != 0, fresh = !run && g_tmLeft == g_tmSet;
+        if (b < 3) {
+            left = std::max(60000LL, left + (b == 0 ? -60000 : b == 1 ? 60000 : 300000));
+            if (fresh) { g_tmSet = left; Save(L"TimerMin", (DWORD)(left / 60000)); } // ajuste no meio da contagem nao muda a duracao escolhida
+        }
         else if (b == 3) run = !run;
-        else { left = 300000; run = false; }
+        else { left = g_tmSet; run = false; }
         g_tmLeft = left; g_tmEnd = run ? now + left : 0;
     } else {
         const int step[] = {-60, 60, -5, 5};
@@ -339,6 +430,8 @@ static LRESULT CALLBACK PanelProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         std::wstring title = g_panelId == W_VOL ? std::wstring(T(S_W_VOL)) + L": " + std::to_wstring(g_widgets[W_VOL].value) + L"%"
             : g_panelId == W_SW ? Clock(Stopwatch()) + L"." + std::to_wstring(Stopwatch() / 100 % 10)
             : g_panelId == W_TIMER ? Clock(TimerLeft())
+            : g_panelId == W_BAT ? BatteryText()
+            : g_panelId == W_NET ? (g_netDown.empty() ? std::wstring(T(S_NET_NONE)) : g_netDown + L"   " + g_netUp + L"   " + g_netName)
             : AlarmText() + T(g_alOn ? S_ALARM_ON : S_ALARM_OFF);
         Text(dc, title.c_str(), {0, 0, c.right, S(46)}, DT_CENTER);
         for (int i = 0; i < n; i++) {
@@ -361,8 +454,8 @@ static void TogglePanel(int id, int center) {
     g_panel = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"VoidBarAcao", L"", WS_POPUP | WS_BORDER,
                               0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     Popup(g_panel, center, S(300), S(90));
-    // so o cronometro (decimos) e o timer mudam sozinhos; volume e alarme redesenham quando mudam
-    if (id == W_SW || id == W_TIMER) SetTimer(g_panel, 1, id == W_SW ? 100 : 500, nullptr);
+    // so o cronometro (decimos), o timer e a rede mudam sozinhos; volume, bateria e alarme redesenham quando mudam
+    if (id == W_SW || id == W_TIMER || id == W_NET) SetTimer(g_panel, 1, id == W_SW ? 100 : 500, nullptr);
     SetForegroundWindow(g_panel);
 }
 

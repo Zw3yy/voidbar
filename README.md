@@ -17,10 +17,12 @@
 ## Recursos
 
 - **Barra de tarefas completa:** programas fixados, janelas agrupadas por programa, prévia das janelas ao passar o mouse (com × para fechar) e arrastar para reorganizar.
+- **Apps da Store e da web:** podem ser fixados, e cada app web instalado pelo navegador (Chrome, Edge, Brave...) tem o seu próprio botão.
+- **Avisos nos botões:** o botão pisca em laranja quando o programa pede atenção e mostra o progresso de downloads e cópias.
 - **Menu "mais":** com janelas demais, as que não cabem vão para um menu e nunca cobrem os widgets.
 - **Vários monitores:** uma barra por monitor, cada uma com as janelas do seu monitor e com a escala (DPI) certa de cada tela.
 - **Bandeja própria:** os ícones da bandeja do Windows num painel da barra.
-- **Widgets:** CPU e RAM (com gráfico dos últimos 60 s e os programas que mais usam), volume, cronômetro, timer, alarme e mídia.
+- **Widgets:** CPU e RAM (com gráfico dos últimos 60 s e os programas que mais usam), volume, cronômetro, timer, alarme, bateria, rede (download e upload) e mídia.
 - **Mídia:** Spotify, YouTube no navegador e qualquer player que use os controles de mídia do Windows, com anterior, tocar/pausar e próxima.
 - **Letra da música:** clique no nome da música para ver a letra sincronizada, que acompanha a música.
 - **Idiomas:** português, inglês e espanhol. Segue o idioma do Windows, ou escolha em **Configurações › Geral**.
@@ -32,7 +34,7 @@
 | --- | --- |
 | `Ctrl+Alt+B` | Pausa ou liga a barra (devolve a barra do Windows) |
 | Botão do meio num programa | Abre uma nova janela |
-| Botão direito num programa | Fixar, desafixar ou fechar |
+| Botão direito num programa | Tarefas e arquivos recentes do programa, fixar, desafixar ou fechar |
 | Botão direito na barra | Configurações, Gerenciador de Tarefas e sair |
 | Rolar sobre o volume | Ajusta o som |
 | Clique no nome da música | Mostra a letra |
@@ -56,11 +58,12 @@ Depois, baixe o código ([zip](https://github.com/Zw3yy/voidbar/archive/refs/hea
 compilar.bat
 ```
 
-Ele fecha o VoidBar se estiver aberto, compila o `Voidbar.exe` e abre de novo. O comando usado é:
+Ele compila o `Voidbar.exe`, fecha o VoidBar se estiver aberto e abre a versão nova. Se a compilação falhar, a barra aberta continua funcionando. O comando usado é:
 
 ```
 windres voidbar.rc -o voidbar_res.o
-g++ -std=c++17 -Os -s -municode -mwindows -DUNICODE -D_UNICODE voidbar.cpp voidbar_res.o -o Voidbar.exe -static ^
+g++ -c -x c++ nul -o default-manifest.o
+g++ -B. -std=c++17 -Os -s -municode -mwindows -DUNICODE -D_UNICODE voidbar.cpp voidbar_res.o -o Voidbar.exe -static ^
     -ldwmapi -lcomdlg32 -lcomctl32 -lshell32 -lole32 -luuid -lpsapi -lgdi32 -ladvapi32 -lgdiplus
 ```
 
@@ -72,8 +75,10 @@ O projeto é compilado como um arquivo só (`voidbar.cpp` inclui os outros):
 | --- | --- |
 | `voidbar.cpp` | A barra: janelas, fixados, prévia, calendário, menus, monitores e DPI |
 | `widgets.h` | Widgets de CPU e RAM e o desenho de todos os widgets |
-| `extras.h` | Volume, cronômetro, timer, alarme e mídia |
+| `extras.h` | Volume, cronômetro, timer, alarme, bateria, rede e mídia |
+| `jumplist.h` | Tarefas e arquivos recentes no menu do botão direito |
 | `lyrics.h` | Letra da música (busca no LRCLIB) |
+| `version.h` | Número da versão (maior.menor.correção) |
 | `lang.h` | Textos da interface em cada idioma |
 | `glass.h` | Transparência com o papel de parede desfocado |
 | `tray.h` | Bandeja de ícones própria |
@@ -84,7 +89,7 @@ As configurações ficam em `HKEY_CURRENT_USER\Software\VoidBar` e os programas 
 ### Por que é leve
 
 - Sem framework: só a API do Windows, GDI e um pouco de GDI+.
-- Nada roda à toa: o volume chega por aviso do Windows, a mídia é lida numa thread separada e os timers só existem quando algo precisa se mover.
+- Nada roda à toa: o volume e a bateria chegam por aviso do Windows, a mídia é lida numa thread separada e os timers só existem quando algo precisa se mover.
 - A letra só é buscada com o popup aberto, uma vez por música, e a biblioteca de rede só é carregada nessa hora.
 
 ## Adicionar um idioma

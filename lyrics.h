@@ -3,6 +3,7 @@
 // so busca quando o popup da letra esta aberto, uma vez por faixa, e guarda o resultado na
 // memoria. a winhttp so e carregada na primeira busca; nada roda com o popup fechado.
 #include <winhttp.h>
+#include "version.h"
 
 enum { WM_LYRICS = WM_APP + 6 };
 enum { LYR_FETCHING, LYR_SYNCED, LYR_PLAIN, LYR_INSTRUMENTAL, LYR_NOTFOUND, LYR_ERROR };
@@ -32,7 +33,7 @@ static std::string HttpGet(const std::wstring& path, DWORD& status) {
     LYR_FN(WinHttpCloseHandle); LYR_FN(WinHttpSetTimeouts);
 #undef LYR_FN
     if (!WinHttpOpen_ || !WinHttpCloseHandle_) return body;
-    const wchar_t* agent = L"VoidBar/1.0 (barra de tarefas para Windows)"; // o lrclib pede um nome de cliente
+    const wchar_t* agent = L"VoidBar/" VOIDBAR_VERSION L" (barra de tarefas para Windows)"; // o lrclib pede um nome de cliente
     HINTERNET s = WinHttpOpen_(agent, 4 /* winhttp_access_type_automatic_proxy (8.1+) */, nullptr, nullptr, 0);
     if (!s) s = WinHttpOpen_(agent, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
     if (!s) return body;
@@ -200,19 +201,13 @@ static std::shared_ptr<Lyrics> CurrentLyrics() { // thread da interface
     std::wstring key = title + L'\x1f' + artist;
     if (key != g_lyrKey) { g_lyrKey = key; g_lyrScroll = 0; }
     auto& slot = g_lyrCache[key];
-    if (slot) {
-        EnterCriticalSection(&g_lyrLock);
-        bool retry = slot->state == LYR_ERROR; // sem internet antes: tenta de novo ao reabrir
-        LeaveCriticalSection(&g_lyrLock);
-        if (!retry) return slot;
-    }
-    if (g_lyrBusy) { // outra faixa ainda esta sendo buscada; esta vem quando ela terminar
-        if (!slot) slot = std::make_shared<Lyrics>();
-        return slot;
-    }
-    if (g_lyrCache.size() > 40) { auto keep = slot; g_lyrCache.clear(); g_lyrCache[key] = keep; }
+    if (slot) return slot; // inclusive com erro: so tenta de novo ao reabrir o popup (forgeterrors)
+    // outra faixa ainda esta sendo buscada; esta vem quando ela terminar. o "buscando" provisorio
+    // nao vai para o cache: guardado, parecia uma busca em andamento e a letra nunca era pedida
+    if (g_lyrBusy) return std::make_shared<Lyrics>();
+    if (g_lyrCache.size() > 40) g_lyrCache.clear();
     auto& s = g_lyrCache[key];
-    if (!s || s->state == LYR_ERROR) s = std::make_shared<Lyrics>();
+    s = std::make_shared<Lyrics>();
     InterlockedExchange(&g_lyrBusy, 1);
     LyricsJob* job = new LyricsJob{title, artist, album, seconds, s};
     HANDLE t = CreateThread(nullptr, 0, LyricsThread, job, 0, nullptr);
@@ -332,6 +327,14 @@ static LRESULT CALLBACK LyricsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(h, m, w, l);
 }
+// esquece as buscas que falharam (ex.: sem internet), para tentar de novo. so ao abrir o popup:
+// tentar a cada desenho repetia o pedido sem parar enquanto a falha durasse.
+static void ForgetErrors() {
+    EnterCriticalSection(&g_lyrLock);
+    for (auto it = g_lyrCache.begin(); it != g_lyrCache.end();)
+        it = it->second && it->second->state == LYR_ERROR ? g_lyrCache.erase(it) : std::next(it);
+    LeaveCriticalSection(&g_lyrLock);
+}
 static void ToggleLyrics(int center) { // clique no nome da musica
     static bool init = false;
     if (!init) {
@@ -344,6 +347,7 @@ static void ToggleLyrics(int center) { // clique no nome da musica
         RegisterClassW(&wc);
     }
     if (g_lyrWnd) { DestroyWindow(g_lyrWnd); return; }
+    ForgetErrors();
     g_lyrWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"VoidBarLetra", L"", WS_POPUP | WS_BORDER,
                                0, 0, 0, 0, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     g_lyrNotify = g_lyrWnd;

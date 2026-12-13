@@ -6,6 +6,8 @@
 #define _WIN32_WINNT 0x0A00
 #define WINVER 0x0A00
 #define NTDDI_VERSION 0x0A000000
+#include <winsock2.h> // antes de windows.h: usado pelo widget de rede
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <windowsx.h>
 #include <shellapi.h>
@@ -27,9 +29,12 @@ enum { WM_APPBAR = WM_APP + 1, WM_TRAY, T_REFRESH = 1, T_CLOCK, ID_TOGGLE = 100,
        ID_LABELS = 200, ID_COLOR, ID_DEFAULT, ID_TOP, ID_BOTTOM };
 
 struct Task { HWND hwnd; INT_PTR id; std::wstring title; HICON icon; RECT rc; std::wstring key; std::vector<HWND> group;
-              std::vector<HMONITOR> mons; }; // mons: monitor de cada janela do grupo (so com mais de um monitor)
+              std::vector<HMONITOR> mons; // monitor de cada janela do grupo (so com mais de um monitor)
+              std::wstring app; }; // id do app da store ou web; key e este id ou, nos outros, o caminho do .exe
 static bool Has(const Task& t, HWND h) { return std::find(t.group.begin(), t.group.end(), h) != t.group.end(); }
-struct Pin { std::wstring lnk, exe, name; HICON icon; };
+struct Pin { std::wstring lnk, exe, name; HICON icon; std::wstring app; };
+// identifica o botao de um fixado; igual a key das janelas do mesmo programa
+static const std::wstring& PinKey(const Pin& p) { return !p.app.empty() ? p.app : !p.exe.empty() ? p.exe : p.lnk; }
 enum { T_PREVIEW = 3, T_ENTER, T_TRAY, T_ANIM, T_REBUILD = 50, T_RESTART, T_FIXMAX = 60 };
 enum { ID_ANIM = 210, ID_SMALL, ID_MEDIUM, ID_LARGE };
 static std::wstring AppIdOf(HWND h, const std::wstring& exe);
@@ -40,14 +45,20 @@ static HWND g_host, g_trayWin; // bandeja (tray.h)
 static HWND NativeTray();
 static void StartTrayHost(), StopTrayHost(), RaiseTrayHost();
 static void HidePreview();
-static void Launch(const std::wstring& target);
+static void Launch(const std::wstring& target, const std::wstring& args = L"");
 
 static HWND g_bar;
 static bool Ours(HWND h) { DWORD pid = 0; GetWindowThreadProcessId(h, &pid); return pid == GetCurrentProcessId(); }
 static std::vector<Task> g_tasks;
 // selo de cada janela (ex.: mencoes do discord), enviado pelo itaskbarlist3::setoverlayicon dos programas
 static std::map<HWND, HICON> g_overlay;
-enum { WM_TBL_OVERLAY = WM_USER + 79 }; // mensagem que o itaskbarlist manda para a janela em "taskbandhwnd"
+// mensagens que o itaskbarlist manda para a janela em "taskbandhwnd" (wparam: janela do programa)
+enum { WM_TBL_PROGRESS = WM_USER + 64, WM_TBL_PROGSTATE = WM_USER + 65, WM_TBL_OVERLAY = WM_USER + 79 };
+// progresso de cada janela (setprogressvalue / setprogressstate): downloads, copias etc.
+struct Progress { int value = -1, state = 0; }; // value: 0 a 100, -1 = nao informado; state: tbpflag
+static std::map<HWND, Progress> g_progress;
+// janelas pedindo atencao, com o titulo que tinham ao piscar (ver onshell)
+static std::map<HWND, std::wstring> g_flash;
 static std::vector<HWND> g_bars; // uma barra por monitor; g_bars[0] == g_bar
 static HWND g_active, g_painting;
 static std::vector<std::wstring> g_order;
@@ -63,6 +74,16 @@ static void Animate() {
     Redraw();
     if (g_anim) SetTimer(g_bar, T_ANIM, 15, nullptr);
 }
+// agenda a atualizacao da lista de janelas. cada aviso adia um pouco, para juntar varios numa so,
+// mas com limite: um programa que troca o titulo sem parar adiava a atualizacao para sempre.
+static ULONGLONG g_refreshSince; // quando o primeiro aviso pendente chegou (0: nenhum)
+static void QueueRefresh(UINT ms) {
+    ULONGLONG now = GetTickCount64();
+    if (!g_refreshSince) g_refreshSince = now;
+    else if (now - g_refreshSince >= 300) return; // ja esperou demais: deixa o timer atual vencer
+    SetTimer(g_bar, T_REFRESH, ms, nullptr);
+}
+static void CancelRefresh() { KillTimer(g_bar, T_REFRESH); g_refreshSince = 0; }
 static int Level(std::map<INT_PTR, int>& m, INT_PTR id, bool on) { return g_anim ? m[id] : on ? 100 : 0; }
 static bool g_on = false;
 static UINT g_shellMsg, g_taskbarMsg;
@@ -108,6 +129,11 @@ static void UseDpi(int dpi) {
     }
     g_barFont = f.bar; g_iconFont = f.icon; g_font = f.ui;
 }
+struct DpiScope { // troca o dpi ate o fim do bloco (nao usar em volta de algo que processe mensagens)
+    int old;
+    explicit DpiScope(int dpi) : old(g_dpi) { if (dpi != g_dpi) UseDpi(dpi); }
+    ~DpiScope() { if (old != g_dpi) UseDpi(old); }
+};
 static void SetActive(HWND bar) { // barra sob o mouse: popups e medidas seguem o dpi dela
     g_active = bar;
     int dpi = DpiOf(bar);
@@ -150,7 +176,7 @@ static HICON IconOf(HWND h, bool* real = nullptr) {
 // cache por janela: caminho do .exe, id do app e icone. sem isto cada atualizacao abria um
 // processo e mandava wm_geticon para todas as janelas, e o id de apps uwp (chamada com entre
 // processos que pode travar) era consultado varias vezes por janela.
-struct WinInfo { DWORD pid; std::wstring exe, app; bool appDone; HICON icon; bool iconReal; ULONGLONG iconTick; };
+struct WinInfo { DWORD pid; std::wstring exe, app; bool appDone; ULONGLONG appSince; HICON icon; bool iconReal; ULONGLONG iconTick; };
 static std::map<HWND, WinInfo> g_winCache;
 static std::wstring QueryAppId(HWND h, const std::wstring& exe);
 
@@ -183,10 +209,12 @@ static std::wstring AppIdOf(HWND h, const std::wstring& exe) {
     if (!h) return L"";
     WinInfo& w = InfoOf(h);
     if (!w.appDone) {
-        // janela travada: a consulta ao app uwp poderia bloquear a barra inteira
-        if (exe.find(L"ApplicationFrameHost.exe") != std::wstring::npos && IsHungAppWindow(h)) return L"";
+        if (IsHungAppWindow(h)) return L""; // janela travada: a consulta poderia bloquear a barra inteira
+        ULONGLONG now = GetTickCount64();
+        if (!w.appSince) w.appSince = now;
         w.app = QueryAppId(h, exe);
-        w.appDone = true;
+        // o programa pode informar o id pouco depois de abrir a janela: insiste por alguns segundos
+        w.appDone = !w.app.empty() || now - w.appSince > 5000;
     }
     return w.app;
 }
@@ -195,6 +223,28 @@ static BOOL CALLBACK Collect(HWND h, LPARAM p) {
     if (IsTaskWindow(h)) ((std::vector<HWND>*)p)->push_back(h);
     return TRUE;
 }
+
+// ---------- id dos apps (appusermodelid) ----------
+// propriedades que o programa poe na janela ou no atalho: 2 comando, 3 icone, 4 nome, 5 id
+static PROPERTYKEY AppProp(DWORD pid) { return {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, pid}; }
+static std::wstring StoreText(IPropertyStore* store, DWORD pid) {
+    std::wstring s;
+    PROPVARIANT v; PropVariantInit(&v);
+    if (SUCCEEDED(store->GetValue(AppProp(pid), &v)) && v.vt == VT_LPWSTR && v.pwszVal) s = v.pwszVal;
+    PropVariantClear(&v);
+    return s;
+}
+static std::wstring WindowText(HWND h, DWORD pid) {
+    std::wstring s;
+    IPropertyStore* store = nullptr;
+    if (SUCCEEDED(SHGetPropertyStoreForWindow(h, __uuidof(IPropertyStore), (void**)&store))) { s = StoreText(store, pid); store->Release(); }
+    return s;
+}
+// app web instalado pelo chrome, edge, brave etc.: "Brave._crx_abcdef"
+static bool IsWebApp(const std::wstring& id) { return id.find(L"._crx_") != std::wstring::npos; }
+// so estes ids viram botao proprio: web e store ("familia!app"). os outros (ex.: "Brave", do
+// navegador comum) continuam agrupados pelo .exe, como os fixados que ja existem.
+static bool OwnButton(const std::wstring& id) { return IsWebApp(id) || id.find(L'!') != std::wstring::npos; }
 
 static void PinDir(wchar_t* dir) {
     ExpandEnvironmentStringsW(L"%APPDATA%\\VoidBar\\", dir, MAX_PATH);
@@ -222,20 +272,26 @@ static void LoadPins() {
         std::wstring lnk = std::wstring(dir) + f.cFileName, name = f.cFileName;
         name.resize(name.size() - 4);
         wchar_t exe[MAX_PATH] = L"";
+        std::wstring app;
         IShellLinkW* link;
         if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&link))) {
             IPersistFile* file;
             if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, (void**)&file))) {
-                if (SUCCEEDED(file->Load(lnk.c_str(), STGM_READ))) link->GetPath(exe, MAX_PATH, nullptr, 0);
+                IPropertyStore* store;
+                if (SUCCEEDED(file->Load(lnk.c_str(), STGM_READ))) {
+                    link->GetPath(exe, MAX_PATH, nullptr, 0);
+                    if (SUCCEEDED(link->QueryInterface(__uuidof(IPropertyStore), (void**)&store))) { app = StoreText(store, 5); store->Release(); }
+                    if (!OwnButton(app)) app.clear();
+                }
                 file->Release();
             }
             link->Release();
         }
-        if (!*exe && name.find(L"Explor") != std::wstring::npos)
+        if (!*exe && app.empty() && name.find(L"Explor") != std::wstring::npos)
             ExpandEnvironmentStringsW(L"%WINDIR%\\explorer.exe", exe, MAX_PATH);
         SHFILEINFOW info = {};
         SHGetFileInfoW(lnk.c_str(), 0, &info, sizeof info, SHGFI_ICON | SHGFI_LARGEICON);
-        g_pins.push_back({lnk, exe, name, info.hIcon});
+        g_pins.push_back({lnk, exe, name, info.hIcon, app});
     } while (FindNextFileW(find, &f));
     FindClose(find);
 }
@@ -270,7 +326,8 @@ static void LoadOrder() {
 static void AddWindow(HWND h) {
     wchar_t title[200] = L"";
     GetWindowTextW(h, title, 200);
-    g_tasks.push_back({h, (INT_PTR)h, title, CachedIcon(h), {}, ExeOf(h)});
+    std::wstring exe = ExeOf(h), app = AppIdOf(h, exe);
+    g_tasks.push_back({h, (INT_PTR)h, title, CachedIcon(h), {}, app.empty() ? exe : app, {}, {}, app});
 }
 
 static void Refresh() {
@@ -280,40 +337,37 @@ static void Refresh() {
         if (std::find(now.begin(), now.end(), t.hwnd) != now.end()) order.push_back(t.hwnd);
     for (HWND h : now)
         if (std::find(order.begin(), order.end(), h) == order.end()) order.push_back(h);
-    for (auto it = g_overlay.begin(); it != g_overlay.end();) // selos de janelas que fecharam
-        if (std::find(now.begin(), now.end(), it->first) == now.end()) { DestroyIcon(it->second); it = g_overlay.erase(it); }
+    for (auto it = g_overlay.begin(); it != g_overlay.end();) // selos de janelas que fecharam (as de outra area de trabalho virtual ficam)
+        if (!IsWindow(it->first)) { DestroyIcon(it->second); it = g_overlay.erase(it); }
         else ++it;
+    for (auto it = g_progress.begin(); it != g_progress.end();) it = IsWindow(it->first) ? std::next(it) : g_progress.erase(it);
+    const HWND front = GetForegroundWindow(); // a janela em uso nao precisa mais chamar atencao
+    for (auto it = g_flash.begin(); it != g_flash.end();) it = IsWindow(it->first) && it->first != front ? std::next(it) : g_flash.erase(it);
     for (auto it = g_winCache.begin(); it != g_winCache.end();) // esquece janelas que fecharam
         it = std::find(now.begin(), now.end(), it->first) == now.end() ? g_winCache.erase(it) : std::next(it);
-    std::vector<std::wstring> exes;
-    for (HWND h : order) exes.push_back(ExeOf(h));
+    std::vector<std::wstring> names; // key de cada janela
+    for (HWND h : order) { std::wstring exe = ExeOf(h), app = AppIdOf(h, exe); names.push_back(app.empty() ? exe : app); }
     g_tasks.clear();
     for (size_t i = 0; i < g_pins.size(); i++) { // fixados primeiro, abertos ou nao
         bool open = false;
         for (size_t j = 0; j < order.size(); j++)
-            if (order[j] && !g_pins[i].exe.empty() && !lstrcmpiW(exes[j].c_str(), g_pins[i].exe.c_str())) {
+            if (order[j] && !names[j].empty() && !lstrcmpiW(names[j].c_str(), PinKey(g_pins[i]).c_str())) {
                 AddWindow(order[j]);
                 order[j] = nullptr;
                 open = true;
             }
         if (!open) g_tasks.push_back({nullptr, (INT_PTR)(100 + i), g_pins[i].name, g_pins[i].icon, {},
-                                   g_pins[i].exe.empty() ? g_pins[i].lnk : g_pins[i].exe});
+                                   PinKey(g_pins[i]), {}, {}, g_pins[i].app});
     }
     for (HWND h : order) if (h) AddWindow(h);
     SortTasks();
-    // um botao por programa (apps uwp dividem o mesmo .exe: separa pelo id)
-    auto groupOf = [](const Task& t) {
-        return t.key.find(L"ApplicationFrameHost.exe") != std::wstring::npos ? AppIdOf(t.hwnd, t.key) : t.key;
-    };
+    // um botao por programa. apps da store e web dividem o .exe com outros: a key deles e o id
     std::vector<Task> merged;
-    std::vector<std::wstring> keys; // chave de agrupamento de cada botao, calculada uma unica vez
     for (auto& t : g_tasks) {
-        std::wstring k = t.hwnd ? groupOf(t) : L"";
         Task* same = nullptr;
-        if (t.hwnd) for (size_t i = 0; i < merged.size(); i++) if (merged[i].hwnd && !lstrcmpiW(keys[i].c_str(), k.c_str())) same = &merged[i];
+        if (t.hwnd) for (auto& m : merged) if (m.hwnd && !lstrcmpiW(m.key.c_str(), t.key.c_str())) same = &m;
         if (same) { same->group.push_back(t.hwnd); continue; }
         merged.push_back(t);
-        keys.push_back(k);
         if (t.hwnd) merged.back().group = {t.hwnd};
     }
     g_tasks.swap(merged);
@@ -347,6 +401,11 @@ static COLORREF Offset(COLORREF c, int d) {
     return RGB(f(GetRValue(c)), f(GetGValue(c)), f(GetBValue(c)));
 }
 static COLORREF Tint(int d) { return Offset(g_color, IsLight() ? -d : d); }
+static COLORREF Mix(COLORREF a, COLORREF b, int p) { // p% de b sobre a
+    auto f = [p](int x, int y) { return x + (y - x) * p / 100; };
+    return RGB(f(GetRValue(a), GetRValue(b)), f(GetGValue(a), GetGValue(b)), f(GetBValue(a), GetBValue(b)));
+}
+static const COLORREF ATTENTION = RGB(240, 140, 30);
 
 // realce com o cursor em cima e enquanto pressionado
 static COLORREF Shade(INT_PTR id, COLORREF c) {
@@ -432,7 +491,7 @@ static void Layout(HWND bar, int right, int H) {
         (t.hwnd ? open : pinned)++;
     }
     int w = open ? std::min(B(g_labels ? 190 : 40), (limit - x - pinned * B(40)) / open) : 0;
-    bool overflow = open && w < B(36);
+    bool overflow = open ? w < B(36) : x + pinned * B(40) > limit;
     if (overflow) { w = B(40); limit -= B(34); } // so icones, e espaco para o botao "mais"
     for (Task* t : shown) {
         int iw = t->hwnd ? w : B(40);
@@ -467,6 +526,53 @@ static Surface* SurfaceFor(HWND h, HDC screen, int w, int hh) {
     if (!s.dc || !s.bmp) { if (s.bmp) DeleteObject(s.bmp); if (s.dc) DeleteDC(s.dc); return nullptr; }
     s.old = SelectObject(s.dc, s.bmp);
     return &(g_surf[h] = s);
+}
+
+static bool Flashing(const std::vector<HWND>& wins) {
+    for (HWND w : wins) if (g_flash.count(w)) return true;
+    return false;
+}
+// preenche o fundo do botao com o progresso. com varias janelas vale a mais urgente: erro,
+// pausado, normal e por ultimo o indeterminado (botao inteiro em tom fraco, sem timer de animacao)
+static void DrawProgress(HDC dc, RECT r, const std::vector<HWND>& wins) {
+    auto rank = [](int s) { return s & TBPF_ERROR ? 4 : s & TBPF_PAUSED ? 3 : s & TBPF_NORMAL ? 2 : 1; };
+    const Progress* p = nullptr;
+    for (HWND w : wins) {
+        auto it = g_progress.find(w);
+        if (it != g_progress.end() && (!p || rank(it->second.state) > rank(p->state))) p = &it->second;
+    }
+    if (!p) return;
+    int kind = rank(p->state), percent = p->value;
+    if (kind == 1 || (percent < 0 && kind > 2)) percent = 100; // erro ou pausa sem valor: botao inteiro
+    if (percent <= 0) return;
+    COLORREF c = kind == 4 ? RGB(220, 60, 60) : kind == 3 ? RGB(220, 180, 40) : RGB(30, 180, 80);
+    r.right = r.left + std::max(B(4), (int)(r.right - r.left) * percent / 100);
+    Round(dc, r, Mix(g_color, c, kind == 1 ? 25 : 50), B(6));
+}
+
+// hora e data no formato regional do windows. a data sai sem o ano, que nao cabe na barra: do
+// formato curto (ex.: "M/d/yyyy", "yyyy-MM-dd") fica so a parte do dia e do mes.
+static int g_clockMinute = -1; // minuto ja formatado; -1 refaz (hora ou formato regional mudou)
+static std::wstring g_clockTime, g_clockDate;
+static std::wstring DayMonthFormat(std::wstring f) {
+    size_t first = f.find_first_of(L"dM"), last = f.find_last_of(L"dM"), year = f.find(L'y');
+    if (first == std::wstring::npos || year == std::wstring::npos) return f;
+    if (year > last) return f.substr(0, last + 1);
+    if (year < first) return f.substr(first);
+    return f;
+}
+static void UpdateClock() {
+    SYSTEMTIME st; GetLocalTime(&st);
+    int minute = ((st.wMonth * 32 + st.wDay) * 24 + st.wHour) * 60 + st.wMinute;
+    if (minute == g_clockMinute) return;
+    g_clockMinute = minute;
+    wchar_t s[80] = L"", f[80] = L"";
+    if (!GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, s, 80)) wsprintfW(s, L"%02d:%02d", st.wHour, st.wMinute);
+    g_clockTime = s;
+    GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, LOCALE_SSHORTDATE, f, 80);
+    std::wstring format = DayMonthFormat(f);
+    if (format.empty() || !GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, 0, &st, format.c_str(), s, 80, nullptr)) wsprintfW(s, L"%02d/%02d", st.wDay, st.wMonth);
+    g_clockDate = s;
 }
 
 static void PaintBar(HWND h);
@@ -506,13 +612,10 @@ static void PaintBar(HWND h) {
     Box(dc, {right - B(10), B(6), right - B(10) + 1, H - B(6)}, Tint(60));
     Round(dc, {right - B(70), B(3), right - B(12), H - B(3)}, Shade(HIT_CLOCK, bg), B(6));
     Round(dc, {right - B(100), B(3), right - B(72), H - B(3)}, Shade(HIT_TRAY, bg), B(6));
-    SYSTEMTIME st; GetLocalTime(&st);
-    wchar_t clock[16];
-    wsprintfW(clock, L"%02d:%02d", st.wHour, st.wMinute);
-    Text(dc, clock, {right - B(70), B(2), right - B(12), H / 2 + B(1)}, DT_CENTER);
-    wsprintfW(clock, L"%02d/%02d", st.wDay, st.wMonth);
+    UpdateClock();
+    Text(dc, g_clockTime.c_str(), {right - B(70), B(2), right - B(12), H / 2 + B(1)}, DT_CENTER);
     SetTextColor(dc, Tint(150));
-    Text(dc, clock, {right - B(70), H / 2 - B(1), right - B(12), H - B(2)}, DT_CENTER);
+    Text(dc, g_clockDate.c_str(), {right - B(70), H / 2 - B(1), right - B(12), H - B(2)}, DT_CENTER);
     SetTextColor(dc, fore);
     SelectObject(dc, g_iconFont);
     Text(dc, L"\uE71D", {0, 0, B(44), H}, DT_CENTER);
@@ -522,10 +625,11 @@ static void PaintBar(HWND h) {
     DrawWidgets(dc, right, H);
     Layout(h, right, H);
     HWND fg = GetForegroundWindow();
-    bool activeMore = false;
+    bool activeMore = false, flashMore = false;
     for (auto& t : g_tasks) if (Has(t, fg) && std::count(g_moreIds.begin(), g_moreIds.end(), t.id)) activeMore = true;
-    if (g_moreRc.right) { // botao "mais": em destaque se a janela ativa esta no menu
-        Round(dc, g_moreRc, Shade(HIT_MORE, Tint(activeMore ? 40 : 16)), B(6));
+    for (auto& t : g_tasks) if (t.hwnd && std::count(g_moreIds.begin(), g_moreIds.end(), t.id) && Flashing(Here(t, h))) flashMore = true;
+    if (g_moreRc.right) { // botao "mais": em destaque se a janela ativa (ou uma pedindo atencao) esta no menu
+        Round(dc, g_moreRc, Shade(HIT_MORE, flashMore ? Mix(g_color, ATTENTION, 60) : Tint(activeMore ? 40 : 16)), B(6));
         SelectObject(dc, g_iconFont);
         Text(dc, L"\uE712", g_moreRc, DT_CENTER);
         SelectObject(dc, g_barFont);
@@ -536,7 +640,8 @@ static void PaintBar(HWND h) {
         size_t count = here.size();
         int x = t.rc.left, iw = t.rc.right - x + B(3);
         bool active = Has(t, fg), label = g_labels && t.hwnd && iw > B(50);
-        Round(dc, t.rc, Shade(t.id, t.hwnd ? Tint(active ? 40 : 16) : bg), B(6));
+        Round(dc, t.rc, Shade(t.id, !t.hwnd ? bg : Flashing(here) ? Mix(g_color, ATTENTION, 60) : Tint(active ? 40 : 16)), B(6));
+        DrawProgress(dc, t.rc, here);
         if (t.hwnd) { // traco: so programas abertos; longo e azul no ativo
             int lv = Level(g_lvActive, t.id, active), mid = (t.rc.left + t.rc.right) / 2;
             int half = B(5) + std::max(0, (int)(t.rc.right - t.rc.left) / 2 - B(9)) * lv / 100;
@@ -716,7 +821,7 @@ static void ArmClock() { // acorda so na virada do minuto
 }
 
 static void CALLBACK OnCloak(HWINEVENTHOOK, DWORD, HWND, LONG obj, LONG, DWORD, DWORD) {
-    if (obj == OBJID_WINDOW) SetTimer(g_bar, T_REFRESH, 150, nullptr);
+    if (obj == OBJID_WINDOW) QueueRefresh(150);
 }
 
 static BOOL CALLBACK AddBar(HMONITOR mon, HDC, LPRECT, LPARAM) {
@@ -754,6 +859,10 @@ static void RebuildBars() {
         DestroyWindow(g_bars.back());
         g_bars.pop_back();
     }
+    // a barra sob o mouse pode ter sido uma das destruidas
+    g_hover = g_down = 0; g_dragging = false;
+    g_spotHover = -1; g_spotBar = nullptr;
+    SetActive(g_bar);
     g_reserved.clear();
     g_back.clear();
     HidePreview();
@@ -801,7 +910,7 @@ static void SetOn(bool on) {
         StopTrayHost();
         ShowWindow(g_bar, SW_HIDE);
         StopWidgets();
-        KillTimer(g_bar, T_CLOCK); KillTimer(g_bar, T_REFRESH); SyncGlassTimer();
+        KillTimer(g_bar, T_CLOCK); CancelRefresh(); SyncGlassTimer();
         DeregisterShellHookWindow(g_bar);
         if (g_hook) UnhookWinEvent(g_hook);
         if (g_winHook) UnhookWinEvent(g_winHook);
@@ -827,6 +936,7 @@ static void SetOn(bool on) {
         g_tasks.clear();
         for (auto& o : g_overlay) DestroyIcon(o.second); // sem a barra ligada nao chegam avisos de selo
         g_overlay.clear();
+        g_progress.clear(); g_flash.clear();
         g_hover = g_down = 0;
         HidePreview();
         if (g_cal) DestroyWindow(g_cal);
@@ -944,7 +1054,7 @@ static LRESULT CALLBACK PreviewProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (IsIconic(win)) ShowWindowAsync(win, SW_RESTORE);
             SetForegroundWindow(win);
         }
-        SetTimer(g_bar, T_REFRESH, 200, nullptr);
+        QueueRefresh(200);
         return 0;
     }
     if (m != WM_PAINT) return DefWindowProcW(h, m, w, l);
@@ -1118,23 +1228,14 @@ static void Click(INT_PTR id) {
         else Focus(one);
         break;
     }
-    SetTimer(g_bar, T_REFRESH, 150, nullptr);
+    QueueRefresh(150);
 }
 
-// id de apps da store: o .exe deles nao pode (ou nao adianta) ser aberto direto
+// id dos apps da store e web, que tem botao proprio; vazio nos outros programas
 static std::wstring QueryAppId(HWND h, const std::wstring& exe) {
-    std::wstring app;
-    if (exe.find(L"ApplicationFrameHost.exe") != std::wstring::npos) { // uwp: o id esta na janela
-        const PROPERTYKEY key = {{0x9F4C2855, 0x9F79, 0x4B39, {0xA8, 0xD0, 0xE1, 0xD4, 0x2D, 0xE1, 0xD5, 0xF3}}, 5};
-        IPropertyStore* store = nullptr;
-        if (SUCCEEDED(SHGetPropertyStoreForWindow(h, __uuidof(IPropertyStore), (void**)&store))) {
-            PROPVARIANT v; PropVariantInit(&v);
-            if (SUCCEEDED(store->GetValue(key, &v)) && v.vt == VT_LPWSTR) app = v.pwszVal;
-            PropVariantClear(&v);
-            store->Release();
-        }
-        return app;
-    }
+    std::wstring app = WindowText(h, 5);
+    if (OwnButton(app) || exe.find(L"ApplicationFrameHost.exe") != std::wstring::npos) return app; // uwp: o id so esta na janela
+    app.clear();
     typedef LONG (WINAPI *GetId)(HANDLE, UINT32*, PWSTR); // terminal, bloco de notas etc.
     static GetId get = (GetId)(void*)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetApplicationUserModelId");
     DWORD pid = 0;
@@ -1149,21 +1250,34 @@ static std::wstring QueryAppId(HWND h, const std::wstring& exe) {
 
 // shellexecute pode demorar (antivirus, unidade de rede, uac): roda em thread propria para a
 // barra nao ficar parada esperando o programa abrir
+struct LaunchJob { std::wstring target, args; };
 static DWORD WINAPI LaunchThread(LPVOID p) {
-    std::unique_ptr<std::wstring> target((std::wstring*)p);
+    std::unique_ptr<LaunchJob> job((LaunchJob*)p);
     bool com = SUCCEEDED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE));
     SHELLEXECUTEINFOW sei = {sizeof sei};
     sei.fMask = SEE_MASK_NOASYNC; // a thread nao pode terminar antes do lancamento acabar
-    sei.lpFile = target->c_str();
+    sei.lpFile = job->target.c_str();
+    if (!job->args.empty()) sei.lpParameters = job->args.c_str();
     sei.nShow = SW_SHOWNORMAL;
     if (!ShellExecuteExW(&sei)) MessageBeep(MB_ICONWARNING);
     if (com) CoUninitialize();
     return 0;
 }
-static void Launch(const std::wstring& target) {
-    std::wstring* copy = new std::wstring(target);
-    if (HANDLE t = CreateThread(nullptr, 0, LaunchThread, copy, 0, nullptr)) CloseHandle(t);
-    else delete copy;
+static void Launch(const std::wstring& target, const std::wstring& args) {
+    LaunchJob* job = new LaunchJob{target, args};
+    if (HANDLE t = CreateThread(nullptr, 0, LaunchThread, job, 0, nullptr)) CloseHandle(t);
+    else delete job;
+}
+// comando que o navegador informa para reabrir um app web, separado em programa e argumentos
+static bool RelaunchOf(HWND h, std::wstring& exe, std::wstring& args) {
+    std::wstring cmd = IsHungAppWindow(h) ? L"" : WindowText(h, 2);
+    if (cmd.empty()) return false;
+    bool quoted = cmd[0] == L'"';
+    size_t end = cmd.find(quoted ? L'"' : L' ', 1);
+    exe = cmd.substr(quoted, end == std::wstring::npos ? end : end - quoted);
+    args = end == std::wstring::npos ? L"" : cmd.substr(end + 1);
+    args.erase(0, args.find_first_not_of(L' '));
+    return !exe.empty();
 }
 
 // botao do meio: abre outra janela do programa
@@ -1174,22 +1288,81 @@ static void NewWindow(INT_PTR id) {
         // explorer: abrir o atalho/exe pode so focar a janela existente; win+e sempre abre outra
         if (!lstrcmpiW(t.key.substr(t.key.find_last_of(L'\\') + 1).c_str(), L"explorer.exe")) {
             Keys(VK_LWIN, 'E');
-            SetTimer(g_bar, T_REFRESH, 500, nullptr);
+            QueueRefresh(500);
             break;
         }
-        std::wstring target; // o atalho fixado preserva os argumentos
-        for (auto& p : g_pins) if (!lstrcmpiW(p.exe.empty() ? p.lnk.c_str() : p.exe.c_str(), t.key.c_str())) target = p.lnk;
-        if (target.empty() && t.hwnd) {
-            std::wstring app = AppIdOf(t.hwnd, t.key);
-            if (!app.empty()) target = L"shell:AppsFolder\\" + app;
-        }
+        std::wstring target, args; // o atalho fixado preserva os argumentos
+        for (auto& p : g_pins) if (!lstrcmpiW(PinKey(p).c_str(), t.key.c_str())) target = p.lnk;
+        if (target.empty() && !t.app.empty() && !(IsWebApp(t.app) && RelaunchOf(t.hwnd, target, args)))
+            target = L"shell:AppsFolder\\" + t.app;
         if (target.empty()) target = t.key;
         AllowSetForegroundWindow(ASFW_ANY); // a janela nova pode vir para a frente
-        Launch(target);
-        SetTimer(g_bar, T_REFRESH, 500, nullptr);
+        Launch(target, args);
+        QueueRefresh(500);
         break;
     }
 }
+
+// cria o atalho na pasta dos fixados. apps da store apontam para o item deles no menu iniciar;
+// apps web, para o comando, o icone e o nome que o navegador informa na janela.
+static std::wstring JumpId(const Task& t, const std::wstring& lnk); // jumplist.h
+static bool PinTask(const Task& t) {
+    std::wstring name, exe = t.key, args, icon;
+    PIDLIST_ABSOLUTE item = nullptr;
+    if (t.app.empty()) {
+        name = exe.substr(exe.find_last_of(L'\\') + 1);
+        name = name.substr(0, name.find_last_of(L'.'));
+    } else if (IsWebApp(t.app) && RelaunchOf(t.hwnd, exe, args)) {
+        name = WindowText(t.hwnd, 4);
+        icon = WindowText(t.hwnd, 3);
+        if (name.empty() || name[0] == L'@') name = t.title; // "@arquivo,-n": texto guardado numa dll
+    } else {
+        if (FAILED(SHParseDisplayName((L"shell:AppsFolder\\" + t.app).c_str(), nullptr, &item, 0, nullptr))) return false;
+        PWSTR shown = nullptr;
+        if (SUCCEEDED(SHGetNameFromIDList(item, SIGDN_NORMALDISPLAY, &shown))) { name = shown; CoTaskMemFree(shown); }
+    }
+    for (wchar_t& c : name) if (c < 32 || wcschr(L"\\/:*?\"<>|", c)) c = L' ';
+    if (name.size() > 80) name.resize(80);
+    while (!name.empty() && (name.back() == L' ' || name.back() == L'.')) name.pop_back();
+    if (name.empty()) name = L"App";
+    wchar_t dir[MAX_PATH]; PinDir(dir);
+    std::wstring path = dir + name + L".lnk";
+    for (int n = 2; GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; n++) // outro programa com o mesmo nome
+        path = dir + name + L" (" + std::to_wstring(n) + L").lnk";
+    bool ok = false;
+    IShellLinkW* link;
+    if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&link))) {
+        if (item) link->SetIDList(item);
+        else {
+            link->SetPath(exe.c_str());
+            if (!args.empty()) link->SetArguments(args.c_str());
+            size_t comma = icon.rfind(L','); // "arquivo,indice"
+            if (comma != std::wstring::npos) link->SetIconLocation(icon.substr(0, comma).c_str(), _wtoi(icon.c_str() + comma + 1));
+            else if (!icon.empty()) link->SetIconLocation(icon.c_str(), 0);
+        }
+        // o id liga o atalho as janelas do app (ver loadpins) e, nos outros programas, a lista do menu
+        // com ele fechado. um id com caminho e so o padrao do windows: nao precisa ser guardado.
+        std::wstring id = JumpId(t, L"");
+        if (id.find(L'\\') != std::wstring::npos) id.clear();
+        IPropertyStore* store;
+        if (!id.empty() && SUCCEEDED(link->QueryInterface(__uuidof(IPropertyStore), (void**)&store))) {
+            PROPVARIANT v; PropVariantInit(&v);
+            v.vt = VT_LPWSTR; v.pwszVal = (LPWSTR)id.c_str(); // setvalue copia; nao e para liberar
+            if (SUCCEEDED(store->SetValue(AppProp(5), v))) store->Commit();
+            store->Release();
+        }
+        IPersistFile* file;
+        if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, (void**)&file))) {
+            ok = SUCCEEDED(file->Save(path.c_str(), TRUE));
+            file->Release();
+        }
+        link->Release();
+    }
+    if (item) CoTaskMemFree(item);
+    return ok;
+}
+
+#include "jumplist.h"
 
 // botao direito num programa
 static void TaskMenu(INT_PTR id) {
@@ -1197,36 +1370,26 @@ static void TaskMenu(INT_PTR id) {
     for (auto& x : g_tasks) if (x.id == id) t = x;
     if (t.key.empty()) return;
     std::wstring lnk;
-    for (auto& p : g_pins) if (!lstrcmpiW(p.exe.empty() ? p.lnk.c_str() : p.exe.c_str(), t.key.c_str())) lnk = p.lnk;
-    bool store = t.hwnd && !AppIdOf(t.hwnd, t.key).empty(); // apps da store: sem fixar
+    for (auto& p : g_pins) if (!lstrcmpiW(PinKey(p).c_str(), t.key.c_str())) lnk = p.lnk;
+    // app da store que (ainda) nao informou o id: o .exe e so a moldura, nao adianta fixar
+    bool frame = t.app.empty() && t.key.find(L"ApplicationFrameHost.exe") != std::wstring::npos;
+    const std::vector<JumpItem> jump = JumpItems(JumpId(t, lnk));
     HMENU menu = CreatePopupMenu();
+    AppendJumpItems(menu, jump);
     AppendMenuW(menu, MF_STRING, 1, T(S_NEW_WINDOW));
-    AppendMenuW(menu, lnk.empty() && store ? MF_GRAYED : MF_STRING, 2, lnk.empty() ? T(S_PIN) : T(S_UNPIN));
+    AppendMenuW(menu, lnk.empty() && frame ? MF_GRAYED : MF_STRING, 2, lnk.empty() ? T(S_PIN) : T(S_UNPIN));
     if (t.hwnd) { AppendMenuW(menu, MF_SEPARATOR, 0, nullptr); AppendMenuW(menu, MF_STRING, 3, T(S_CLOSE)); }
     if (t.group.size() > 1) ModifyMenuW(menu, 3, MF_STRING, 3, T(S_CLOSE_ALL));
     POINT p; GetCursorPos(&p);
     SetForegroundWindow(g_bar);
     int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, 0, g_bar, nullptr);
     DestroyMenu(menu);
+    if (cmd >= JUMP_FIRST && cmd - JUMP_FIRST < (int)jump.size()) OpenJumpItem(jump[cmd - JUMP_FIRST], t);
     if (cmd == 1) NewWindow(id);
     if (cmd == 3) for (HWND w : t.group) PostMessageW(w, WM_SYSCOMMAND, SC_CLOSE, 0);
     if (cmd != 2) return;
     if (!lnk.empty()) DeleteFileW(lnk.c_str());
-    else {
-        wchar_t dir[MAX_PATH]; PinDir(dir);
-        std::wstring name = t.key.substr(t.key.find_last_of(L'\\') + 1);
-        name = name.substr(0, name.find_last_of(L'.'));
-        IShellLinkW* link;
-        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_IShellLinkW, (void**)&link))) {
-            link->SetPath(t.key.c_str());
-            IPersistFile* file;
-            if (SUCCEEDED(link->QueryInterface(IID_IPersistFile, (void**)&file))) {
-                file->Save((std::wstring(dir) + name + L".lnk").c_str(), TRUE);
-                file->Release();
-            }
-            link->Release();
-        }
-    }
+    else if (!PinTask(t)) MessageBeep(MB_ICONWARNING);
     LoadPins();
     Refresh();
 }
@@ -1249,8 +1412,27 @@ static void MakeFonts() { // tamanho da barra mudou: refaz as fontes de todos os
 
 #include "settings.h"
 
+// avisos do shell. flashwindowex chega como "flash" a cada vez que acende e "redraw" a cada vez que
+// apaga: o botao segue o ritmo do programa, sem timer, e fica aceso se a ultima foi "flash".
+// "redraw" tambem e o aviso de titulo novo (ex.: "(1) conversa"), que nao deve apagar o destaque.
+static void OnShell(WPARAM code, HWND w) {
+    const WPARAM REDRAW = 6, FLASH = 0x8006, ACTIVATED = 4, RUDE_ACTIVATED = 0x8004;
+    auto title = [w] { wchar_t s[200] = L""; GetWindowTextW(w, s, 200); return std::wstring(s); };
+    if (code == FLASH) {
+        if (w != GetForegroundWindow()) { g_flash[w] = title(); Redraw(); }
+        return; // a lista de janelas nao mudou
+    }
+    auto it = g_flash.find(w);
+    if (it != g_flash.end()) {
+        std::wstring now = code == REDRAW ? title() : L"";
+        if (code == REDRAW && now != it->second) it->second = now;
+        else if (code == REDRAW || code == ACTIVATED || code == RUDE_ACTIVATED) { g_flash.erase(it); Redraw(); }
+    }
+    QueueRefresh(100);
+}
+
 static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
-    if (m == g_shellMsg && g_on) { SetTimer(h, T_REFRESH, 100, nullptr); return 0; }
+    if (m == g_shellMsg && g_on) { OnShell(w, (HWND)l); return 0; }
     if (m == g_taskbarMsg && h == g_bar) { // o explorer reiniciou
         Tray(NIM_ADD);
         if (w == OWN_BROADCAST) return 0; // aviso enviado por nos mesmos
@@ -1298,7 +1480,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         // a bandeja do explorer pode voltar para a frente da nossa (ex.: ao abrir o iniciar, que
         // tambem muda o foco): reafirma aqui e a cada minuto, em vez de a cada 400 ms
-        if (w == T_REFRESH) { KillTimer(h, T_REFRESH); RaiseTrayHost(); Refresh(); }
+        if (w == T_REFRESH) { CancelRefresh(); RaiseTrayHost(); Refresh(); }
         else if (w == T_CLOCK) { RaiseTrayHost(); if (g_glass) WallpaperChanged(); Redraw(); ArmClock(); } // apresentacao de slides: so refaz o fundo se o papel de parede mudou
         else if (w == T_REBUILD) { KillTimer(h, T_REBUILD); if (g_on) RebuildBars(); }
         else if (w == T_FIXMAX) { KillTimer(h, T_FIXMAX); EnumWindows(FixMaximized, 0); }
@@ -1314,15 +1496,37 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_SETTINGCHANGE: // papel de parede alterado (este aviso chega o tempo todo por outros motivos)
         if (g_on && g_glass && w == SPI_SETDESKWALLPAPER && WallpaperChanged()) Redraw();
+        if (l && !lstrcmpiW((const wchar_t*)l, L"intl")) { g_clockMinute = -1; Redraw(); } // formato regional mudou
         return 0;
     case WM_BACKDROP: BackdropDone((BackdropJob*)l); return 0;
     case WM_POLLED: if (g_on) { SyncVolume(); Redraw(); if (g_panel) InvalidateRect(g_panel, nullptr, FALSE); LyricsPolled(); } return 0;
-    case WM_TIMECHANGE: if (g_on) { Redraw(); ArmClock(); } return 0;
+    case WM_POWERBROADCAST: // carga mudou, ou entrou/saiu da tomada
+        if (h == g_bar && (w == PBT_POWERSETTINGCHANGE || w == PBT_APMPOWERSTATUSCHANGE || w == PBT_APMRESUMEAUTOMATIC) && ReadBattery() && g_on) {
+            Redraw();
+            if (g_panel) InvalidateRect(g_panel, nullptr, FALSE);
+        }
+        return TRUE;
+    case WM_TIMECHANGE: g_clockMinute = -1; if (g_on) { Redraw(); ArmClock(); } return 0;
     case WM_DPICHANGED: // escala de um monitor mudou, ou a barra foi para um monitor com outra escala
         if (g_on) SetTimer(g_bar, T_REBUILD, 300, nullptr);
         return 0;
     case WM_DISPLAYCHANGE: // monitor ligado, desligado ou alterado (chega varias vezes seguidas)
         if (h == g_bar && g_on) SetTimer(h, T_REBUILD, 500, nullptr);
+        return 0;
+    case WM_TBL_PROGRESS: { // lparam: 0 a 65534
+        if (!g_on || !IsWindow((HWND)w)) return 0;
+        Progress& p = g_progress[(HWND)w];
+        int value = (int)(std::max<LPARAM>(0, std::min<LPARAM>(65534, l)) * 100 / 65534);
+        int state = p.state & (TBPF_NORMAL | TBPF_ERROR | TBPF_PAUSED) ? p.state : TBPF_NORMAL; // informar valor liga o modo normal
+        if (value == p.value && state == p.state) return 0; // ha programas que avisam centenas de vezes por segundo
+        p.value = value; p.state = state;
+        Redraw();
+        return 0;
+    }
+    case WM_TBL_PROGSTATE: // lparam: tbpflag (0 apaga)
+        if (!g_on || !IsWindow((HWND)w)) return 0;
+        if (l) g_progress[(HWND)w].state = (int)l; else g_progress.erase((HWND)w);
+        Redraw();
         return 0;
     case WM_TBL_OVERLAY: { // wparam: janela; lparam: icone do selo (nulo apaga)
         auto it = g_overlay.find((HWND)w);
@@ -1353,7 +1557,13 @@ static LRESULT CALLBACK Proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         ScreenToClient(h, &p);
         RECT c; GetClientRect(h, &c);
-        if (WidgetHit(p.x, c.right) == HIT_WIDGET + W_VOL) { Volume(GET_WHEEL_DELTA_WPARAM(w) > 0 ? 2 : -2); Redraw(); }
+        static int acc; // touchpads mandam muitos avisos pequenos: soma ate dar pelo menos 1%
+        if (WidgetHit(p.x, c.right) != HIT_WIDGET + W_VOL) { acc = 0; return 0; }
+        int delta = GET_WHEEL_DELTA_WPARAM(w);
+        if ((delta > 0) != (acc > 0)) acc = 0; // mudou de sentido
+        acc += delta;
+        const int unit = WHEEL_DELTA / 2; // um passo da roda = 2%
+        if (int percent = acc / unit) { acc -= percent * unit; Volume(percent); Redraw(); }
         return 0;
     }
     case WM_ENDSESSION: if (w && h == g_bar) SetOn(false); return 0;
@@ -1409,6 +1619,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
         return 0;
     }
     MigrateOldName();
+    if (AutoStart()) SetAutoStart(true); // o .exe pode ter mudado de pasta: regrava o caminho atual
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX icc = {sizeof icc, ICC_DATE_CLASSES};
     InitCommonControlsEx(&icc);

@@ -13,8 +13,10 @@ static Widget g_widgets[] = {
     {L"", S_W_TIMER, L"WidgetTimer", false, true, 0, {}},
     {L"", S_W_ALARM, L"WidgetAlarme", false, true, 0, {}},
     {L"", S_W_MEDIA, L"WidgetSpotify", false, true, 0, {}},
+    {L"", S_W_BAT, L"WidgetBateria", false, true, 0, {}},
+    {L"", S_W_NET, L"WidgetRede", false, true, 0, {}},
 };
-enum { W_CPU, W_RAM, W_VOL, W_SW, W_TIMER, W_ALARM, W_SPOT, WIDGETS, HIT_WIDGET = 10, T_SAMPLE = 20, ID_WIDGETS = 120, ID_CHECK = 300 };
+enum { W_CPU, W_RAM, W_VOL, W_SW, W_TIMER, W_ALARM, W_SPOT, W_BAT, W_NET, WIDGETS, HIT_WIDGET = 10, T_SAMPLE = 20, ID_WIDGETS = 120, ID_CHECK = 300 };
 
 struct Usage { std::wstring name; double cpu; SIZE_T mem; };
 static HWND g_flyout;
@@ -84,6 +86,7 @@ static void Sample() {
         if (h.size() > 60) h.erase(h.begin());
     }
     ExtraTick();
+    if (g_widgets[W_NET].on) ReadNet();
     // redesenha a barra so se algo que aparece nela mudou (antes era sempre, a cada segundo)
     static std::vector<long long> last;
     std::vector<long long> now = {g_ring, g_alOn};
@@ -91,7 +94,9 @@ static void Sample() {
     if (Shown(W_RAM)) now.push_back(g_widgets[W_RAM].value);
     if (Shown(W_SW)) now.push_back((long long)(Stopwatch() / 1000));
     if (Shown(W_TIMER)) now.push_back((long long)(TimerLeft() / 1000));
-    if (now != last) { last.swap(now); Redraw(); }
+    static std::wstring lastNet;
+    std::wstring net = Shown(W_NET) ? g_netDown + g_netUp : L"";
+    if (now != last || net != lastNet) { last.swap(now); lastNet.swap(net); Redraw(); }
     if (g_flyout) { ScanTop(); InvalidateRect(g_flyout, nullptr, FALSE); }
 }
 
@@ -102,20 +107,21 @@ static void ResetWidgets() {
     if (g_lyrWnd) DestroyWindow(g_lyrWnd);
     for (auto& w : g_widgets) w.hist.clear();
     g_prevTotal = 0;
+    g_netTick = 0; // a primeira leitura depois de uma pausa so serve de base
 }
 static void StopWidgets() { ResetWidgets(); StopPoller(); }
 static void StartWidgets() {
     ResetWidgets();
     SyncPoller(); // nao reinicia a thread se ela ja estiver rodando
-    // volume e spotify vem do poller; o timer de 1 s so serve aos widgets abaixo
-    for (int i : {W_CPU, W_RAM, W_SW, W_TIMER, W_ALARM})
+    // volume e spotify vem do poller, a bateria por aviso do windows; o timer de 1 s so serve aos widgets abaixo
+    for (int i : {W_CPU, W_RAM, W_SW, W_TIMER, W_ALARM, W_NET})
         if (g_widgets[i].on) { Sample(); SetTimer(g_bar, T_SAMPLE, 1000, nullptr); return; }
 }
 
 // ---------- na barra ----------
-static int g_wOrder[WIDGETS] = {0, 1, 2, 3, 4, 5, 6}, g_lastW;
-static bool Shown(int i) { return g_widgets[i].on && (i != W_SPOT || g_hasSession); }
-static int WidthOf(int i) { return B(i == W_SPOT ? 240 : i == W_SW || i == W_TIMER ? 76 : 66); }
+static int g_wOrder[WIDGETS] = {0, 1, 2, 3, 4, 5, 6, 7, 8}, g_lastW;
+static bool Shown(int i) { return g_widgets[i].on && (i != W_SPOT || g_hasSession) && (i != W_BAT || g_hasBattery); }
+static int WidthOf(int i) { return B(i == W_SPOT ? 240 : i == W_NET ? 92 : i == W_SW || i == W_TIMER ? 76 : 66); }
 static int WidgetsWidth() {
     int n = 0;
     for (int i = 0; i < WIDGETS; i++) if (Shown(i)) n += WidthOf(i);
@@ -146,6 +152,14 @@ static void DrawWidgets(HDC dc, int right, int H) {
         Widget& w = g_widgets[i];
         RECT r = WidgetRect(i, right, H);
         Round(dc, r, g_ring == i ? RGB(190, 60, 60) : Shade(HIT_WIDGET + i, i == W_SPOT ? Tint(14) : g_color), B(6));
+        if (i == W_NET) { // duas linhas, como o relogio: download e upload
+            if (g_netDown.empty()) { Text(dc, T(S_NET_NONE), r, DT_CENTER); continue; }
+            Text(dc, g_netDown.c_str(), {r.left + B(6), B(2), r.right - B(4), H / 2 + B(1)}, DT_LEFT);
+            COLORREF fore = SetTextColor(dc, Tint(150));
+            Text(dc, g_netUp.c_str(), {r.left + B(6), H / 2 - B(1), r.right - B(4), H - B(2)}, DT_LEFT);
+            SetTextColor(dc, fore);
+            continue;
+        }
         std::wstring text = std::wstring(w.label) + L" " + std::to_wstring(w.value) + L"%";
         const wchar_t* glyph = nullptr;
         int percent = i <= W_VOL ? w.value : -1; // -1: sem barra de progresso
@@ -157,6 +171,8 @@ static void DrawWidgets(HDC dc, int right, int H) {
         if (i == W_SW) { glyph = L"\uE916"; text = Clock(Stopwatch()); }
         if (i == W_TIMER) { glyph = L"\uE823"; text = Clock(TimerLeft()); }
         if (i == W_ALARM) { glyph = L"\uEA8F"; text = g_alOn ? AlarmText() : L"--:--"; }
+        wchar_t battery[2] = {BatteryGlyph(), 0};
+        if (i == W_BAT) { glyph = battery; text = std::to_wstring(w.value) + L"%"; percent = w.value; }
         RECT label = {r.left, 0, r.right, H - B(4)};
         if (i == W_SPOT) {
             EnterCriticalSection(&g_spotLock);
@@ -186,7 +202,8 @@ static void DrawWidgets(HDC dc, int right, int H) {
         RECT track = {r.left + B(8), H - B(8), r.right - B(8), H - B(5)};
         Round(dc, track, Tint(45), B(2));
         track.right = track.left + (track.right - track.left) * percent / 100;
-        Round(dc, track, i == W_SPOT ? RGB(30, 215, 96) : percent > 85 && i < W_VOL ? RGB(232, 90, 90)
+        if (i == W_BAT) Round(dc, track, g_batteryAc ? RGB(30, 180, 80) : percent <= 20 ? RGB(232, 90, 90) : RGB(64, 156, 255), B(2));
+        else Round(dc, track, i == W_SPOT ? RGB(30, 215, 96) : percent > 85 && i < W_VOL ? RGB(232, 90, 90)
                                                                           : RGB(64, 156, 255), B(2));
     }
 }
@@ -222,9 +239,18 @@ static void DragWidget(int from, int to) { // indices dos widgets
     Redraw();
 }
 static void SaveWidgetOrder() {
-    DWORD v = 0;
-    for (int i = 0; i < WIDGETS; i++) v |= g_wOrder[i] << (i * 4);
-    Save(L"OrdemWidgets", v);
+    ULONGLONG v = 0; // 4 bits por widget
+    for (int i = 0; i < WIDGETS; i++) v |= (ULONGLONG)g_wOrder[i] << (i * 4);
+    RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\VoidBar", L"OrdemWidgets", REG_QWORD, &v, sizeof v);
+}
+// aceita a ordem salva por versoes com menos widgets (dword): os que faltam vao para o fim
+static void LoadWidgetOrder() {
+    ULONGLONG v = 0; DWORD size = sizeof v, seen = 0;
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\VoidBar", L"OrdemWidgets", RRF_RT_REG_DWORD | RRF_RT_REG_QWORD, nullptr, &v, &size)) return;
+    int n = 0;
+    auto add = [&](int i) { if (i < WIDGETS && !(seen & (1u << i))) { seen |= 1u << i; g_wOrder[n++] = i; } };
+    for (DWORD i = 0; i < size * 2; i++) add((int)(v >> (i * 4)) & 15);
+    for (int i = 0; i < WIDGETS; i++) add(i);
 }
 static void ToggleFlyout(HWND bar, int index);
 static void WidgetClick(HWND bar, int index, int x) {
@@ -315,9 +341,9 @@ static void InitWidgets() {
     for (auto& w : g_widgets) w.on = Load(w.key, 1) != 0;
     g_alMin = Load(L"AlarmeMin", 420) % 1440;
     g_alOn = Load(L"AlarmeLigado", 0) != 0;
-    DWORD order = Load(L"OrdemWidgets", 0x6543210), seen = 0;
-    for (int i = 0; i < WIDGETS; i++) seen |= 1u << ((order >> (i * 4)) & 15);
-    if (seen == (1u << WIDGETS) - 1) for (int i = 0; i < WIDGETS; i++) g_wOrder[i] = (order >> (i * 4)) & 15;
+    g_tmLeft = g_tmSet = std::max(1ul, std::min(10080ul, Load(L"TimerMin", 5))) * 60000ull; // ate uma semana
+    LoadWidgetOrder();
+    InitBattery();
     WNDCLASSW wc = {};
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);

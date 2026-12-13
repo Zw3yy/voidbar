@@ -26,7 +26,10 @@
     X(S_UNPIN,          L"Desafixar",                             L"Unpin",                                 L"Desanclar") \
     X(S_CLOSE,          L"Fechar",                                L"Close",                                 L"Cerrar") \
     X(S_CLOSE_ALL,      L"Fechar todas",                          L"Close all",                             L"Cerrar todas") \
-    X(S_OLD_RUNNING,    L"O BarraWidgets antigo (barra.exe) ainda está aberto. Feche-o e abra o VoidBar de novo.", \
+    X(S_TASKS,          L"Tarefas",                               L"Tasks",                                 L"Tareas") \
+    X(S_RECENT,         L"Recentes",                              L"Recent",                                L"Recientes") \
+    X(S_FREQUENT,       L"Mais usados",                           L"Frequent",                              L"Frecuentes") \
+    X(S_OLD_RUNNING,   L"O BarraWidgets antigo (barra.exe) ainda está aberto. Feche-o e abra o VoidBar de novo.", \
                         L"The old BarraWidgets (barra.exe) is still open. Close it and open VoidBar again.", \
                         L"El antiguo BarraWidgets (barra.exe) sigue abierto. Ciérralo y vuelve a abrir VoidBar.") \
     X(S_SETTINGS_TITLE, L"Configurações do VoidBar",              L"VoidBar settings",                      L"Configuración de VoidBar") \
@@ -77,7 +80,16 @@
     X(S_W_MEDIA,        L"Mídia: Spotify, YouTube e outros (aparece quando toca)", \
                         L"Media: Spotify, YouTube and more (shows while playing)", \
                         L"Multimedia: Spotify, YouTube y más (aparece al reproducir)") \
-    X(S_MUTE,           L"Mudo",                                  L"Mute",                                  L"Silenciar") \
+    X(S_W_BAT,          L"Bateria (só em aparelhos com bateria)", L"Battery (only on devices with one)",    L"Batería (solo en equipos con batería)") \
+    X(S_W_NET,          L"Rede (velocidade de download e upload)", L"Network (download and upload speed)",  L"Red (velocidad de descarga y subida)") \
+    X(S_BAT_CHARGING,   L"carregando",                            L"charging",                              L"cargando") \
+    X(S_BAT_PLUGGED,    L"na tomada",                             L"plugged in",                            L"conectada") \
+    X(S_BAT_USING,      L"usando a bateria",                      L"on battery",                            L"usando la batería") \
+    X(S_BAT_LEFT,       L" restantes",                            L" left",                                 L" restantes") \
+    X(S_POWER_SET,      L"Configurações de energia",              L"Power settings",                        L"Configuración de energía") \
+    X(S_NET_NONE,       L"Sem rede",                              L"Offline",                               L"Sin red") \
+    X(S_NET_SET,        L"Configurações de rede",                 L"Network settings",                      L"Configuración de red") \
+    X(S_MUTE,          L"Mudo",                                  L"Mute",                                  L"Silenciar") \
     X(S_UNMUTE,         L"Ativar",                                L"Unmute",                                L"Activar") \
     X(S_START,          L"Iniciar",                               L"Start",                                 L"Iniciar") \
     X(S_RESET,          L"Zerar",                                 L"Reset",                                 L"Reiniciar") \

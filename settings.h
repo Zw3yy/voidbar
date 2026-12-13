@@ -1,6 +1,7 @@
 // janela unica de configuracoes, desenhada com o tema da barra. incluido por voidbar.cpp.
 static const wchar_t* RUN = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 static int g_tab;
+static int g_setDpi = 96; // dpi do monitor desta janela; g_dpi segue a barra sob o mouse
 struct Item { RECT r; const wchar_t* text; int act; bool on, toggle; };
 
 static bool AutoStart() { return !RegGetValueW(HKEY_CURRENT_USER, RUN, L"VoidBar", RRF_RT_REG_SZ, nullptr, nullptr, nullptr); }
@@ -107,9 +108,18 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_DESTROY) g_settings = nullptr;
     if (m == WM_COMMAND && LOWORD(w) == IDCANCEL) { DestroyWindow(h); return 0; } // esc
     if (m == WM_ERASEBKGND) return 1;
+    if (m == WM_DPICHANGED) { // arrastada para um monitor com outra escala
+        g_setDpi = HIWORD(w);
+        const RECT* r = (const RECT*)l;
+        SetWindowPos(h, nullptr, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
     if (m == WM_LBUTTONUP) {
         POINT p = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-        for (auto& i : Items())
+        std::vector<Item> items;
+        { DpiScope dpi(g_setDpi); items = Items(); } // apply fica fora: ele mexe nas barras, no dpi delas
+        for (auto& i : items)
             if (i.act && PtInRect(&i.r, p)) {
                 if (i.act == IDCANCEL + 500) { DestroyWindow(h); return 0; }
                 Apply(h, i.act);
@@ -120,6 +130,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     if (m != WM_PAINT) return DefWindowProcW(h, m, w, l);
+    DpiScope dpi(g_setDpi);
     PAINTSTRUCT ps;
     HDC screen = BeginPaint(h, &ps);
     RECT c; GetClientRect(h, &c);
@@ -154,6 +165,8 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 static void OpenSettings(int tab) {
     g_tab = tab;
     if (g_settings) { InvalidateRect(g_settings, nullptr, FALSE); SetForegroundWindow(g_settings); return; }
+    g_setDpi = DpiOf(nullptr); // abre no centro do monitor principal
+    DpiScope dpi(g_setDpi);
     const DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
     RECT r = {0, 0, S(400), S(370)};
     AdjustWindowRect(&r, style, FALSE);

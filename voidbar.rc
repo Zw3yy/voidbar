@@ -1,2 +1,30 @@
+#include "version.h"
 1 ICON "voidbar.ico"
 1 24 "voidbar.manifest"
+
+1 VERSIONINFO
+FILEVERSION VOIDBAR_VERSION_NUM
+PRODUCTVERSION VOIDBAR_VERSION_NUM
+FILEFLAGSMASK 0x3f
+FILEFLAGS 0
+FILEOS 0x40004
+FILETYPE 1
+FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "VoidBar"
+            VALUE "FileVersion", VOIDBAR_VERSION
+            VALUE "InternalName", "VoidBar"
+            VALUE "OriginalFilename", "Voidbar.exe"
+            VALUE "ProductName", "VoidBar"
+            VALUE "ProductVersion", VOIDBAR_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
