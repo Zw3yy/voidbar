@@ -3,16 +3,19 @@
 // so busca quando o popup da letra esta aberto, uma vez por faixa, e guarda o resultado na
 // memoria. a winhttp so e carregada na primeira busca; nada roda com o popup fechado.
 #include <winhttp.h>
+#include <climits>
+#include <cmath>
 #include "version.h"
 
 enum { WM_LYRICS = WM_APP + 6 };
-enum { LYR_FETCHING, LYR_SYNCED, LYR_PLAIN, LYR_INSTRUMENTAL, LYR_NOTFOUND, LYR_ERROR };
+enum { LYR_FETCHING, LYR_SYNCED, LYR_PLAIN, LYR_INSTRUMENTAL, LYR_NOTFOUND, LYR_ERROR, LYR_OFF };
 struct Lyrics {
     int state = LYR_FETCHING;
     std::vector<std::pair<int, std::wstring>> lines; // (ms, texto); ms = -1 na letra sem tempo
 };
 struct LyricsJob { std::wstring title, artist, album; int seconds; std::shared_ptr<Lyrics> out; };
 
+static bool g_lyrOnline = true;         // configuracoes > geral: buscar letras no lrclib
 static HWND g_lyrWnd;
 static volatile HWND g_lyrNotify;        // lido pela thread da busca
 static CRITICAL_SECTION g_lyrLock;      // protege o conteudo de cada lyrics
@@ -136,56 +139,131 @@ static void ParseLrc(const std::wstring& lrc, std::vector<std::pair<int, std::ws
     }
     std::stable_sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.first < b.first; });
 }
-static void SetResult(LyricsJob& job, const std::string& json) {
-    std::wstring synced, plain;
+// ---------- escolha entre os resultados ----------
+// separa os objetos de uma resposta: a lista de /api/search ou o objeto unico de /api/get
+static std::vector<std::string> JsonObjects(const std::string& j) {
+    std::vector<std::string> v;
+    int depth = 0; size_t start = 0; bool text = false;
+    for (size_t i = 0; i < j.size(); i++) {
+        char c = j[i];
+        if (text) { if (c == '\\') i++; else if (c == '"') text = false; }
+        else if (c == '"') text = true;
+        else if (c == '{') { if (!depth++) start = i; }
+        else if (c == '}' && depth && !--depth) v.push_back(j.substr(start, i + 1 - start));
+    }
+    return v;
+}
+static double JsonNumber(const std::string& j, const char* name) { // -1 se faltar ou for null
+    std::string key = std::string("\"") + name + "\"";
+    size_t i = j.find(key);
+    if (i == std::string::npos) return -1;
+    for (i += key.size(); i < j.size() && (j[i] == ' ' || j[i] == ':'); i++) {}
+    return i < j.size() && isdigit((unsigned char)j[i]) ? strtod(j.c_str() + i, nullptr) : -1;
+}
+// nota de um resultado: quanto menor, melhor. a duracao separa a gravacao certa das versoes ao
+// vivo, remixes e covers, cuja letra sairia do tempo.
+enum { RATE_PLAIN = 100, RATE_INSTRUMENTAL = 200, RATE_OTHER = 1000, RATE_NONE = INT_MAX };
+static int Rate(const std::string& o, int seconds, bool strict) {
+    std::wstring s;
+    bool synced = JsonText(o, "syncedLyrics", s) && !s.empty(), plain = JsonText(o, "plainLyrics", s) && !s.empty();
+    double length = JsonNumber(o, "duration");
+    int diff = seconds <= 0 ? 0 : length < 0 ? 9999 : (int)std::min(9999.0, fabs(length - seconds));
+    if (strict && (seconds <= 0 || diff > 5)) return RATE_NONE;
+    if (diff <= 15) {
+        if (synced) return diff;
+        if (plain) return RATE_PLAIN + diff;
+        if (o.find("\"instrumental\":true") != std::string::npos) return RATE_INSTRUMENTAL + diff;
+    }
+    return synced || plain ? RATE_OTHER + diff : RATE_NONE;
+}
+static Lyrics ReadLyrics(const std::string& o, int rate) {
     Lyrics r;
-    if (JsonText(json, "syncedLyrics", synced)) ParseLrc(synced, r.lines);
-    if (!r.lines.empty()) r.state = LYR_SYNCED;
-    else if (JsonText(json, "plainLyrics", plain) && !plain.empty()) {
-        r.state = LYR_PLAIN;
+    std::wstring text;
+    r.state = LYR_INSTRUMENTAL;
+    if (rate >= RATE_INSTRUMENTAL && rate < RATE_OTHER) return r;
+    if (JsonText(o, "syncedLyrics", text)) ParseLrc(text, r.lines);
+    if (!r.lines.empty() && rate < RATE_OTHER) { r.state = LYR_SYNCED; return r; }
+    r.state = LYR_PLAIN;
+    if (JsonText(o, "plainLyrics", text) && !text.empty()) {
+        r.lines.clear();
         size_t p = 0;
-        while (p <= plain.size()) {
-            size_t e = plain.find(L'\n', p);
-            if (e == std::wstring::npos) e = plain.size();
-            std::wstring t = plain.substr(p, e - p);
+        while (p <= text.size()) {
+            size_t e = text.find(L'\n', p);
+            if (e == std::wstring::npos) e = text.size();
+            std::wstring t = text.substr(p, e - p);
             if (!t.empty() && t.back() == L'\r') t.pop_back();
             r.lines.push_back({-1, t.empty() ? L" " : t});
             p = e + 1;
         }
-    } else r.state = json.find("\"instrumental\":true") != std::string::npos ? LYR_INSTRUMENTAL : LYR_NOTFOUND;
-    EnterCriticalSection(&g_lyrLock);
-    job.out->lines.swap(r.lines);
-    job.out->state = r.state;
-    LeaveCriticalSection(&g_lyrLock);
+    }
+    for (auto& l : r.lines) l.first = -1; // tempos de outra versao: mostra so o texto
+    if (r.lines.empty()) r.state = LYR_NOTFOUND;
+    return r;
+}
+
+// ---------- busca ----------
+static std::wstring Trim(std::wstring s) {
+    while (!s.empty() && iswspace(s.back())) s.pop_back();
+    while (!s.empty() && iswspace(s[0])) s.erase(0, 1);
+    return s;
+}
+// "musica (clipe oficial) [4k]" -> "musica"
+static std::wstring WithoutBrackets(const std::wstring& s) {
+    std::wstring q;
+    int depth = 0;
+    for (wchar_t ch : s) {
+        if (ch == L'(' || ch == L'[') depth++;
+        else if ((ch == L')' || ch == L']') && depth) depth--;
+        else if (!depth) q += ch;
+    }
+    q = Trim(q);
+    return q.empty() ? s : q;
 }
 static DWORD WINAPI LyricsThread(LPVOID p) {
     std::unique_ptr<LyricsJob> job((LyricsJob*)p);
-    std::wstring base = L"track_name=" + UrlArg(job->title) + L"&artist_name=" + UrlArg(job->artist);
-    std::wstring get = L"/api/get?" + base;
-    if (!job->album.empty()) get += L"&album_name=" + UrlArg(job->album);
-    if (job->seconds > 0) get += L"&duration=" + std::to_wstring(job->seconds);
-    DWORD status = 0;
-    std::string json = HttpGet(get, status);
-    // sem par exato (nome do album ou duracao diferentes): procura so por nome e artista
-    if (status == 404) json = HttpGet(L"/api/search?" + base, status);
-    // videos (youtube etc.): o titulo costuma ser "artista - musica (clipe oficial)" e o
-    // "artista" e o canal; tenta uma busca livre pelo titulo sem os parenteses
-    if (status == 200 && json.find("\"syncedLyrics\"") == std::string::npos && json.find("\"plainLyrics\"") == std::string::npos) {
-        std::wstring q;
-        int depth = 0;
-        for (wchar_t ch : job->title) {
-            if (ch == L'(' || ch == L'[') depth++;
-            else if ((ch == L')' || ch == L']') && depth) depth--;
-            else if (!depth) q += ch;
+    std::string best;
+    int rate = RATE_NONE;
+    bool offline = false;
+    // cada pedido guarda o melhor resultado ate agora; true quando nao vale a pena continuar
+    auto ask = [&](const std::wstring& path, bool strict = false) {
+        DWORD status = 0;
+        std::string json = HttpGet(path, status);
+        if (status != 200) { // 400 e 404: nada para este pedido, mas outro ainda pode achar
+            offline = status != 400 && status != 404;
+            return offline;
         }
-        if (q.find(L" - ") != std::wstring::npos) json = HttpGet(L"/api/search?q=" + UrlArg(q), status);
-    }
-    if (status == 200) SetResult(*job, json);
-    else {
-        EnterCriticalSection(&g_lyrLock);
-        job->out->state = status == 404 ? LYR_NOTFOUND : LYR_ERROR;
-        LeaveCriticalSection(&g_lyrLock);
-    }
+        for (auto& o : JsonObjects(json))
+            if (int r = Rate(o, job->seconds, strict); r < rate) { rate = r; best = o; }
+        return rate < RATE_PLAIN;
+    };
+    auto named = [](const std::wstring& title, const std::wstring& artist) {
+        return L"track_name=" + UrlArg(title) + L"&artist_name=" + UrlArg(artist);
+    };
+    auto search = [&] {
+        std::wstring title = WithoutBrackets(job->title), artist = job->artist;
+        if (size_t n = artist.size(); n > 8 && artist.compare(n - 8, 8, L" - Topic") == 0) artist.resize(n - 8); // canais do youtube
+        if (!artist.empty()) { // o lrclib recusa pedidos sem artista
+            std::wstring get = L"/api/get?" + named(job->title, artist);
+            if (!job->album.empty()) get += L"&album_name=" + UrlArg(job->album);
+            if (job->seconds > 0 && job->seconds <= 3600) get += L"&duration=" + std::to_wstring(job->seconds);
+            if (ask(get) || (rate >= RATE_INSTRUMENTAL && rate < RATE_OTHER)) return;
+            if (ask(L"/api/search?" + named(title, artist))) return;
+        }
+        // videos e arquivos sem etiquetas: o titulo costuma ser "artista - musica"
+        size_t dash = title.find(L" - ");
+        if (dash != std::wstring::npos) {
+            if (ask(L"/api/search?" + named(Trim(title.substr(dash + 3)), Trim(title.substr(0, dash))))) return;
+            ask(L"/api/search?q=" + UrlArg(title));
+        } else if (artist.empty()) ask(L"/api/search?q=" + UrlArg(title), true); // so o nome: exige a mesma duracao
+    };
+    search();
+    Lyrics r;
+    if (rate != RATE_NONE) r = ReadLyrics(best, rate);
+    else r.state = offline ? LYR_ERROR : LYR_NOTFOUND;
+    EnterCriticalSection(&g_lyrLock);
+    job->out->lines.swap(r.lines);
+    job->out->state = r.state;
+    LeaveCriticalSection(&g_lyrLock);
     InterlockedExchange(&g_lyrBusy, 0);
     if (HWND h = g_lyrNotify) PostMessageW(h, WM_LYRICS, 0, 0);
     return 0;
@@ -253,12 +331,13 @@ static void PaintLyrics(HWND h) {
     Box(dc, {S(12), S(34), c.right - S(12), S(35)}, Tint(24));
 
     RECT body = {S(16), S(40), c.right - S(16), c.bottom - S(8)};
-    auto lyr = CurrentLyrics();
+    auto lyr = g_lyrOnline ? CurrentLyrics() : nullptr;
     KillTimer(h, 1);
     EnterCriticalSection(&g_lyrLock);
-    int state = lyr ? lyr->state : LYR_NOTFOUND;
+    int state = !g_lyrOnline ? LYR_OFF : lyr ? lyr->state : LYR_NOTFOUND;
     const wchar_t* msg = state == LYR_FETCHING ? T(S_LYR_FETCHING) : state == LYR_INSTRUMENTAL ? T(S_LYR_INSTR)
-                       : state == LYR_NOTFOUND ? T(S_LYR_NOTFOUND) : state == LYR_ERROR ? T(S_LYR_ERROR) : nullptr;
+                       : state == LYR_NOTFOUND ? T(S_LYR_NOTFOUND) : state == LYR_ERROR ? T(S_LYR_ERROR)
+                       : state == LYR_OFF ? T(S_LYR_OFF) : nullptr;
     if (msg) { SetTextColor(dc, dim); Text(dc, msg, body, DT_CENTER); }
     else {
         auto& lines = lyr->lines;

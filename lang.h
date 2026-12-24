@@ -104,7 +104,9 @@
     X(S_LYR_FETCHING,   L"Buscando a letra...",                   L"Looking for the lyrics...",             L"Buscando la letra...") \
     X(S_LYR_INSTR,      L"Música instrumental",                   L"Instrumental track",                    L"Canción instrumental") \
     X(S_LYR_NOTFOUND,   L"Letra não encontrada",                  L"Lyrics not found",                      L"Letra no encontrada") \
-    X(S_LYR_ERROR,      L"Sem conexão com o LRCLIB",              L"Can't reach LRCLIB",                    L"Sin conexión con LRCLIB")
+    X(S_LYR_ERROR,      L"Sem conexão com o LRCLIB",              L"Can't reach LRCLIB",                    L"Sin conexión con LRCLIB") \
+    X(S_LYR_OFF,        L"Letras online desligadas (Configurações)", L"Online lyrics are off (Settings)",     L"Letras en línea desactivadas (Configuración)") \
+    X(S_LYR_ONLINE,     L"Buscar letras de músicas online (LRCLIB)", L"Find song lyrics online (LRCLIB)",     L"Buscar letras de canciones en línea (LRCLIB)")
 
 #define LANG_ID(id, ...) id,
 enum StringId { STRINGS(LANG_ID) STRING_COUNT };

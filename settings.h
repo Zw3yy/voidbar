@@ -44,6 +44,7 @@ static std::vector<Item> Items() {
     } else if (g_tab == 2) {
         sw(T(S_AUTOSTART), 14, AutoStart());
         sw(T(S_PER_MONITOR), 15, g_perMonitor);
+        sw(T(S_LYR_ONLINE), 16, g_lyrOnline);
         // idioma: uma linha para o rotulo e outra para as opcoes (os nomes nao cabem ao lado)
         add(16, 368, T(S_LANGUAGE), 0, false, false); y += 34;
         for (int i = 0, n = LANG_COUNT + 1, w = 368 / n; i < n; i++)
@@ -67,6 +68,11 @@ static void Apply(HWND h, int a) {
         g_perMonitor = !g_perMonitor;
         Save(L"JanelasPorMonitor", g_perMonitor);
         if (g_on) { HidePreview(); Refresh(); }
+    }
+    else if (a == 16) {
+        g_lyrOnline = !g_lyrOnline;
+        Save(L"LetrasOnline", g_lyrOnline);
+        if (g_lyrWnd) InvalidateRect(g_lyrWnd, nullptr, FALSE);
     }
     else if (a == 20 || a == 21) g_bottom = a == 21;
     else if (a >= 30 && a <= 32) { g_size = a == 30 ? 85 : a == 31 ? 100 : 135; MakeFonts(); }

@@ -24,7 +24,7 @@
 - **Bandeja própria:** os ícones da bandeja do Windows num painel da barra.
 - **Widgets:** CPU e RAM (com gráfico dos últimos 60 s e os programas que mais usam), volume, cronômetro, timer, alarme, bateria, rede (download e upload) e mídia.
 - **Mídia:** Spotify, YouTube no navegador e qualquer player que use os controles de mídia do Windows, com anterior, tocar/pausar e próxima.
-- **Letra da música:** clique no nome da música para ver a letra sincronizada, que acompanha a música.
+- **Letra da música:** clique no nome da música para ver a letra sincronizada, que acompanha a música. A letra vem do LRCLIB, que recebe o título, o artista, o álbum e a duração da música; dá para desligar em **Configurações › Geral**.
 - **Idiomas:** português, inglês e espanhol. Segue o idioma do Windows, ou escolha em **Configurações › Geral**.
 - **Aparência:** transparência com o papel de parede desfocado, cor, tamanho, posição (topo ou rodapé) e animações.
 

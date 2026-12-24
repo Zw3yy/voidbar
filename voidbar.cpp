@@ -1640,6 +1640,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int) {
     g_color = Load(L"Cor", DEFAULT_COLOR);
     g_bottom = Load(L"Rodape", 0) != 0;
     g_perMonitor = Load(L"JanelasPorMonitor", 1) != 0;
+    g_lyrOnline = Load(L"LetrasOnline", 1) != 0;
     g_anim = Load(L"Animacoes", 1) != 0;
     g_size = Load(L"Tamanho", 100);
     g_glass = Load(L"Vidro", 0) != 0;
